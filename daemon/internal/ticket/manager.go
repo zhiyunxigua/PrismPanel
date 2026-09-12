@@ -3,6 +3,7 @@ package ticket
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"fmt"
 	"net/netip"
 	"path"
 	"strings"
@@ -216,14 +217,42 @@ func (m *Manager) ConsumeRestrictedFrom(token, scope, resourceType, resourceID, 
 	if err != nil {
 		return Ticket{}, err
 	}
-	if item.Scope != scope || item.ResourceType != resourceType || item.ResourceID != resourceID ||
-		item.Method != strings.ToUpper(method) || !ticketPathAllowed(*item, cleanPath) {
-		return Ticket{}, apperr.New("PERMISSION_DENIED", "临时凭证不允许当前文件操作")
+	if reason := restrictedMismatch(item, scope, resourceType, resourceID, cleanPath, method); reason != "" {
+		return Ticket{}, apperr.New("PERMISSION_DENIED", "临时凭证不允许当前文件操作（"+reason+"）")
 	}
 	if err := item.validateSource(clientIP); err != nil {
 		return Ticket{}, err
 	}
 	return consumeTicketLocked(item)
+}
+
+// restrictedMismatch 逐项比对票据与请求，返回第一处不一致的说明；全部一致时返回空串。
+//
+// 历史教训：过去把 scope / resource_type / resource_id / method / path 五项合并成
+// 一句「临时凭证不允许当前文件操作」，一旦触发就无法判断是哪一项不一致（2026-09
+// 线上「文件管理上传文件失败」排查因此多花了好几轮）。现在把不一致项直接带进
+// 错误文案，并在 daemon 侧额外记录一条 WARN 日志（见 api.consumeFileTicket），
+// 客户端与运维两侧都能一眼定位。
+func restrictedMismatch(item *Ticket, scope, resourceType, resourceID, requestPath, method string) string {
+	upperMethod := strings.ToUpper(method)
+	switch {
+	case item.Scope != scope:
+		return fmt.Sprintf("scope 不一致：票据 %q，请求 %q", item.Scope, scope)
+	case item.ResourceType != resourceType:
+		return fmt.Sprintf("resource_type 不一致：票据 %q，请求 %q", item.ResourceType, resourceType)
+	case item.ResourceID != resourceID:
+		return fmt.Sprintf("resource_id 不一致：票据 %q，请求 %q", item.ResourceID, resourceID)
+	case item.Method != upperMethod:
+		return fmt.Sprintf("method 不一致：票据 %q，请求 %q", item.Method, upperMethod)
+	case !ticketPathAllowed(*item, requestPath):
+		// 请求路径为空时 normalizePath 会归一成 "."——旧版 daemon 只读
+		// X-Prism-Path header、读不到 ?path= query 时就是这种形态，故额外提示。
+		if requestPath == "." {
+			return fmt.Sprintf("path 不一致：票据 %q，请求 %q（请求未携带 path）", strings.Join(item.Paths, ","), requestPath)
+		}
+		return fmt.Sprintf("path 不一致：票据 %q，请求 %q", strings.Join(item.Paths, ","), requestPath)
+	}
+	return ""
 }
 
 func (m *Manager) activeTicketLocked(token string) (*Ticket, error) {

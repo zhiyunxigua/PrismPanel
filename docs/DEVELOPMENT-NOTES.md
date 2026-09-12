@@ -1,6 +1,6 @@
 # PrismPanel 开发笔记（WinApp 国际版启动器 / 构建 / 已知坑）
 
-> 本文档汇总本项目已知的开发信息，便于测试与排查。最后更新：2026-08-23。
+> 本文档汇总本项目已知的开发信息，便于测试与排查。最后更新：2026-09-13。
 
 ## 项目结构
 - `panel/`：Go 管理端（MySQL，含 SQLite 回退 `modernc.org/sqlite` + `toSQLite` 翻译器）。
@@ -38,6 +38,13 @@
 - 版本 JSON `arguments.jvm` 占位符必须全部替换（`${classpath}` 等），否则 Java 报"找不到主类"。
 - Java 要求以版本 JSON `javaVersion.majorVersion/component` 为准（26.2 → 25 / java-runtime-epsilon）。
 - 进程环境变量 `APPDATA/appdata` 指向游戏目录；`java.exe`（非 javaw）。
+
+## 文件临时凭证与路径传输（2026-09「上传文件失败」事故）
+- **票据五项绑定**：daemon 消费文件票据时比对 `scope / resource_type / resource_id / method / path`，任一项不一致即 `PERMISSION_DENIED`。文案已改为点名不一致字段并给出双方取值：`临时凭证不允许当前文件操作（path 不一致：票据 "Log5.txt"，请求 "."）`；同时 daemon 记一条 WARN `file ticket rejected`（含 scope/resource/method/path/query_path/header_path），客户端与运维两侧都能一次定位。
+- **路径双通道**：所有发送方在文件请求里同时发送 `?path=` query 与 ASCII 安全的 `X-Prism-Path` header —— panel → daemon 走 `panel/internal/daemon/client.go` 的 `applyLegacyPathHeader`（覆盖代理转发与下载导出），WinApp「本机打开→自动回传」走 `winapp/internal/fileopen/service.go` 的分块上传。新版 daemon 以 query 为准，只识别该 header 的旧版 daemon 也能取到路径。**非 ASCII 路径不写 header**（Go 客户端写非 Latin-1 头值会直接报错 `invalid header field value`），中文路径必须配合新版 daemon。
+- **症状对照**：只有「列目录」正常，上传/读取/编辑/删除全部报「临时凭证不允许当前文件操作」= daemon 读到的请求路径为空（被归一成 `.`）。列目录正常是因为它的路径本来就是 `.`，与票据一致。
+- **版本必须同批部署**：`build-all.bat windows` 产出的 `build/windows-amd64/{daemon,panel,frontend,winapp}` 整树替换。旧 daemon + 新 panel：ASCII 路径靠 header 兜底可用，中文路径仍失败；换成新 daemon 后全部恢复。**替换 exe 时务必保留 `daemon/data/`（secret.json、实例配置）与 `panel/data/master.key` + `panel.yaml`，否则节点令牌失效/无法解密。**
+- **回归测试**：`daemon/internal/api/file_ticket_mismatch_test.go`（query 路径成功、缺路径时报 path 不一致、header 兜底成功、scope 不一致点名）、`panel/internal/daemon/file_path_header_test.go`（ASCII 补发 header、非 ASCII 不写 header）、`winapp/internal/fileopen/service_test.go`（分块回传同样双通道）。
 
 ## 已知坑
 - **不要用 PowerShell `Get-Content -Raw`/`Set-Content` 改 Go 源文件**（按 GBK 读 UTF-8 → 中文乱码吞换行，曾损坏 app.go 等）。编辑一律用 write/edit 工具（UTF-8 无 BOM）。

@@ -20,6 +20,21 @@ import (
 
 const MaxOpenFileSize int64 = 64 * 1024 * 1024
 
+// filePathHeader 是文件路径的旧版传输通道：daemon 侧 fileTarget 以 ?path= query
+// 优先、缺失时回退读取该 header（见 daemon/internal/api/files.go）。
+const filePathHeader = "X-Prism-Path"
+
+// isASCIIHeaderValue 判断值能否安全放入 HTTP 头（可打印 ASCII，无控制字符）。
+// Go 客户端写非 Latin-1 头值会直接报错（invalid header field value）。
+func isASCIIHeaderValue(value string) bool {
+	for index := 0; index < len(value); index++ {
+		if value[index] < 0x20 || value[index] > 0x7E {
+			return false
+		}
+	}
+	return true
+}
+
 type Runtime struct {
 	APIBaseURL   string
 	ProxySession string
@@ -542,6 +557,13 @@ func (s *Service) sendUploadChunk(ctx context.Context, task *watchTask, uploadGr
 		request.Header.Set("X-Prism-Upload-Final", fmt.Sprintf("%t", final))
 		if uploadGrant.Mode == "proxy" {
 			request.Header.Set("X-Prism-Client-Session", task.runtime.ProxySession)
+		}
+		// 路径同时写入 ASCII 安全的 X-Prism-Path header：只识别该 header 的旧版
+		// daemon 会读到空路径（归一成 "."）→ 与票据绑定的路径不一致 → 回传失败并报
+		// 「临时凭证不允许当前文件操作」；新版 daemon 以 query 为准，不受影响。
+		// 非 ASCII 路径不写 header（Go 客户端会拒绝非 Latin-1 头值），这类路径需新版 daemon。
+		if uploadGrant.Path != "" && isASCIIHeaderValue(uploadGrant.Path) {
+			request.Header.Set(filePathHeader, uploadGrant.Path)
 		}
 		response, requestErr := s.client.Do(request)
 		if requestErr != nil {

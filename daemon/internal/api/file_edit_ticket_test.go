@@ -173,7 +173,11 @@ func TestFileEditRejectsPathMismatch(t *testing.T) {
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 (body: %s)", recorder.Code, recorder.Body.String())
 	}
-	if !strings.Contains(recorder.Body.String(), "临时凭证不允许当前文件操作") {
-		t.Fatalf("unexpected error body: %s", recorder.Body.String())
+	// 文案必须点名不一致的字段并给出双方取值（2026-09 事故后加固：五项校验不再
+	// 合并成一句无法定位的「临时凭证不允许当前文件操作」）。
+	for _, want := range []string{"临时凭证不允许当前文件操作", "path 不一致", "config/a.txt", "config/b.txt"} {
+		if !strings.Contains(recorder.Body.String(), want) {
+			t.Fatalf("error body %s does not mention %q", recorder.Body.String(), want)
+		}
 	}
 }

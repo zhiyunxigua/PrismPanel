@@ -371,7 +371,9 @@ func (s *Server) handleFileProxy(writer http.ResponseWriter, request *http.Reque
 	}
 	headers.Set("Authorization", "Bearer "+grant.DaemonTicket)
 	// 路径经 URL query 透传（百分号编码，支持中文等非 Latin-1 字符）；
-	// header 中的 X-Prism-Path 不复制，避免 Go 写请求时对非 ASCII 头值报错。
+	// 客户端发来的 X-Prism-Path 不复制（避免转发非 ASCII 头值时 Go 客户端报错），
+	// 改由 daemon.Client.FileRequest 在路径为纯 ASCII 时按 query 重建该 header，
+	// 以便只识别 header 的旧版 daemon 也能取到路径（否则它读到空路径 → 归一成 "."）。
 	// 兼容旧客户端：query 缺失时回退读取 X-Prism-Path header（仅 ASCII 路径可用）。
 	query := make(url.Values)
 	path := strings.TrimSpace(request.URL.Query().Get("path"))

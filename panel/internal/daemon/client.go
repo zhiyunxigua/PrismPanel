@@ -237,6 +237,10 @@ func (c *Client) readLoop(conn *websocket.Conn) error {
 	}
 }
 
+// filePathHeader 是文件路径的旧版传输通道：daemon 侧 fileTarget 以 ?path= query
+// 优先、缺失时回退读取该 header（见 daemon/internal/api/files.go）。
+const filePathHeader = "X-Prism-Path"
+
 // FileRequest 向 daemon 的 /api/v1/files/<operation> 发起文件请求。
 // query 中的参数会以 URL query 形式透传（如 path，需百分号编码以支持中文路径），
 // headers 仅用于 ASCII 安全的自定义头。
@@ -254,6 +258,10 @@ func (c *Client) FileRequest(ctx context.Context, operation, method string, head
 		}
 	}
 	endpoint.RawQuery = queryValues.Encode()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	applyLegacyPathHeader(headers, query)
 	request, err := http.NewRequestWithContext(ctx, method, endpoint.String(), body)
 	if err != nil {
 		return nil, err
@@ -261,6 +269,36 @@ func (c *Client) FileRequest(ctx context.Context, operation, method string, head
 	request.ContentLength = contentLength
 	request.Header = headers.Clone()
 	return http.DefaultClient.Do(request)
+}
+
+// applyLegacyPathHeader 把 query 里的 path 同时写入 X-Prism-Path header。
+//
+// 路径以 URL query 为准（百分号编码，支持中文等非 Latin-1 字符），但只发送 query
+// 会让「只识别 X-Prism-Path 的旧版 daemon」读到空路径 —— daemon 把它归一成 "."，
+// 与票据绑定的真实路径不一致，于是所有列表以外的文件操作（上传/读取/编辑/删除…）
+// 都返回「临时凭证不允许当前文件操作」。补上该 header 后新旧 daemon 都能取到路径。
+//
+// 非 ASCII 路径不写 header：Go 客户端写非 Latin-1 头值会直接报错
+// （invalid header field value），这类路径只有支持 query 的新版 daemon 能处理。
+func applyLegacyPathHeader(headers http.Header, query url.Values) {
+	if headers == nil || query == nil {
+		return
+	}
+	path := strings.TrimSpace(query.Get("path"))
+	if path == "" || !isASCIIHeaderValue(path) {
+		return
+	}
+	headers.Set(filePathHeader, path)
+}
+
+// isASCIIHeaderValue 判断值能否安全放入 HTTP 头（可打印 ASCII，无控制字符）。
+func isASCIIHeaderValue(value string) bool {
+	for index := 0; index < len(value); index++ {
+		if value[index] < 0x20 || value[index] > 0x7E {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) Call(ctx context.Context, messageType string, input any, output any) error {

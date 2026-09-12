@@ -405,7 +405,16 @@ func (s *Server) consumeFileTicket(request *http.Request, scope string, target f
 		return ticket.Ticket{}, apperr.New("UNAUTHENTICATED", "缺少文件临时凭证")
 	}
 	token := strings.TrimSpace(strings.TrimPrefix(authorization, "Bearer "))
-	return s.tickets.ConsumeRestrictedFrom(token, scope, target.Type, target.ID, relative, request.Method, s.requestSourceIP(request))
+	created, err := s.tickets.ConsumeRestrictedFrom(token, scope, target.Type, target.ID, relative, request.Method, s.requestSourceIP(request))
+	// 票据五项校验失败时把请求侧要素记入日志：客户端只看到一句拒绝文案，
+	// 而「面板与 daemon 版本不一致导致请求路径读不到」这类问题只能靠服务端留痕定位。
+	if err != nil && apperr.From(err).Code == "PERMISSION_DENIED" && s.logger != nil {
+		s.logger.Warn("file ticket rejected",
+			"scope", scope, "resource_type", target.Type, "resource_id", target.ID,
+			"method", request.Method, "path", relative, "query_path", request.URL.Query().Get("path"),
+			"header_path", request.Header.Get(filePathHeader), "error", err)
+	}
+	return created, err
 }
 
 // fileTarget 从请求中解析文件资源与相对路径。
