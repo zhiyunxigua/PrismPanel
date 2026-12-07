@@ -28,6 +28,9 @@ type Manager struct {
 	operatorMu    sync.RWMutex
 	operators     OperatorRegistryState
 	saveOperators func(OperatorRegistryState) error
+	lobbyMu       sync.RWMutex
+	lobby         LobbyCatalog
+	lobbyPath     string
 }
 
 func (m *Manager) SetBeforeStart(hook func(instanceID, workspace string) error) {
@@ -177,8 +180,8 @@ func (m *Manager) RemoveServer(serverID string) error {
 		state := current.state
 		deploymentLocked := current.deploymentLocked
 		current.mu.RUnlock()
-		if belongs && (state != StateStopped || deploymentLocked) {
-			return apperr.New("INSTANCE_BUSY", "服务器仍有实例未停止")
+		if belongs && (!state.Inactive() || deploymentLocked) {
+			return apperr.New("INSTANCE_BUSY", "服务器仍有实例在运行或部署中")
 		}
 	}
 	for id, current := range m.instances {
@@ -246,7 +249,7 @@ func (m *Manager) withFileMutation(instanceID string, requireStopped bool, mutat
 	workspace := current.cfg.Workspace
 	state := current.state
 	current.mu.RUnlock()
-	if requireStopped && state != StateStopped && state != StateFailed {
+	if requireStopped && !state.Inactive() {
 		return apperr.New("INVALID_STATE", "实例运行时不能切换工作目录")
 	}
 	return mutate(workspace)

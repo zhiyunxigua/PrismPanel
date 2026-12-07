@@ -59,6 +59,7 @@ func (s *Server) listUsers(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 	}
+	s.attachUserBindings(request, result.Items)
 	writeSuccess(writer, result)
 }
 
@@ -131,6 +132,9 @@ func (s *Server) handleUser(writer http.ResponseWriter, request *http.Request) {
 		user, err := s.store.GetUser(request.Context(), userID)
 		if err == nil {
 			user, err = s.store.DecorateUser(request.Context(), user)
+		}
+		if err == nil {
+			s.attachUserBinding(request, &user)
 		}
 		if err != nil {
 			writeRequestError(writer, publicError(err))
@@ -263,6 +267,7 @@ func (s *Server) updateUser(writer http.ResponseWriter, request *http.Request, u
 		writeRequestError(writer, err)
 		return
 	}
+	s.attachUserBinding(request, &updated)
 	writeSuccess(writer, updated)
 }
 

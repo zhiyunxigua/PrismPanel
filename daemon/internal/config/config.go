@@ -45,6 +45,7 @@ type StorageConfig struct {
 type FilesConfig struct {
 	MaxEditFileSize        int64 `yaml:"max_edit_file_size"`
 	MaxUploadFileSize      int64 `yaml:"max_upload_file_size"`
+	UploadChunkSizeKiB     int64 `yaml:"upload_chunk_size_kib"`
 	MaxExtractedSize       int64 `yaml:"max_extracted_size"`
 	MaxArchiveDownloadSize int64 `yaml:"max_archive_download_size"`
 	MaxConcurrentTransfers int   `yaml:"max_concurrent_transfers"`
@@ -67,6 +68,7 @@ func Default() Config {
 		Files: FilesConfig{
 			MaxEditFileSize:        5 * 1024 * 1024,
 			MaxUploadFileSize:      2 * 1024 * 1024 * 1024,
+			UploadChunkSizeKiB:     2048,
 			MaxExtractedSize:       20 * 1024 * 1024 * 1024,
 			MaxArchiveDownloadSize: 1 * 1024 * 1024 * 1024,
 			MaxConcurrentTransfers: 4,
@@ -142,6 +144,9 @@ func (c Config) Validate() error {
 	}
 	if c.Files.MaxUploadFileSize <= 0 {
 		return errors.New("files.max_upload_file_size must be positive")
+	}
+	if c.Files.UploadChunkSizeKiB < 64 || c.Files.UploadChunkSizeKiB > 16*1024 {
+		return errors.New("files.upload_chunk_size_kib must be between 64 and 16384")
 	}
 	if c.Files.MaxExtractedSize <= 0 {
 		return errors.New("files.max_extracted_size must be positive")

@@ -223,6 +223,12 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 	); err != nil {
 		return fmt.Errorf("delete user permission overrides: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM user_player_bindings WHERE user_id = ?", userID); err != nil {
+		return fmt.Errorf("delete user player binding: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM ticket_grants WHERE user_id = ?", userID); err != nil {
+		return fmt.Errorf("delete user ticket grants: %w", err)
+	}
 	if _, err := tx.ExecContext(
 		ctx,
 		"UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",

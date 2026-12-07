@@ -36,7 +36,7 @@ func Open(ctx context.Context, cfg config.DatabaseConfig) (*Store, error) {
 }
 
 var logicalTablePattern = regexp.MustCompile(
-	`\b(api_keys|instance_admins|user_permission_overrides|group_permissions|user_preferences|user_groups|sessions|users|nodes|audit_logs|file_operations|operator_state|operators|scheduled_task_targets|scheduled_tasks|task_run_targets|task_runs|plugin_artifacts_v2|plugin_artifacts|proxy_sync_owners|proxy_sync_rules|plugin_deploy_preferences|net_game_observations|net_game_collection_runs|net_games)\b`,
+	`\b(api_keys|instance_admins|user_permission_overrides|group_permissions|user_preferences|user_groups|user_player_bindings|ticket_grants|sessions|users|nodes|audit_logs|file_operations|operator_state|operators|scheduled_task_targets|scheduled_tasks|task_run_targets|task_runs|plugin_artifacts_v2|plugin_artifacts|proxy_sync_owners|proxy_sync_rules|plugin_deploy_preferences|net_game_observations|net_game_collection_runs|net_games)\b`,
 )
 
 type database struct {
@@ -167,21 +167,24 @@ func (s *Store) initializeSchema(ctx context.Context) error {
 			('admin','server.view'),('admin','server.create'),('admin','server.configure'),('admin','server.deploy'),('admin','server.delete'),
 			('admin','instance.start'),('admin','instance.stop'),('admin','instance.restart'),('admin','instance.kill'),
 			('admin','console.read'),('admin','console.command'),('admin','file.read'),('admin','file.write'),('admin','file.delete'),
-			('admin','player.view'),('admin','player.kick'),('admin','player.message'),('admin','player.transfer'),('admin','player.whitelist.manage'),
+			('admin','player.view'),('admin','player.kick'),('admin','player.message'),('admin','player.transfer'),('admin','player.whitelist.manage'),('admin','playerdata.ship'),
 			('admin','mail.send'),
 			('admin','plugin.view'),('admin','plugin.upload'),('admin','plugin.deploy'),('admin','plugin.remove'),
 			('admin','firewall.view'),('admin','firewall.manage'),('admin','task.view'),('admin','task.cancel'),('admin','task.retry'),
+			('admin','resourcepack.view'),('admin','resourcepack.manage'),
 			('admin','schedule.view'),('admin','schedule.manage'),
 			('admin','alert.view'),('admin','alert.acknowledge'),('admin','audit.view'),
 			('admin','user.view'),('admin','user.create'),('admin','user.update'),('admin','user.delete'),('admin','user.password.reset'),('admin','user.sessions.revoke'),
 			('operator','dashboard.view'),('operator','node.view'),('operator','server.view'),('operator','server.deploy'),
 			('operator','instance.start'),('operator','instance.stop'),('operator','instance.restart'),('operator','instance.kill'),
 			('operator','console.read'),('operator','console.command'),('operator','file.read'),('operator','file.write'),('operator','file.delete'),
-			('operator','player.view'),('operator','player.kick'),('operator','player.message'),('operator','player.transfer'),('operator','player.whitelist.manage'),
+			('operator','player.view'),('operator','player.kick'),('operator','player.message'),('operator','player.transfer'),('operator','player.whitelist.manage'),('operator','playerdata.ship'),
 			('operator','plugin.view'),('operator','plugin.deploy'),('operator','task.view'),('operator','alert.view'),
 			('operator','schedule.view'),('operator','schedule.manage'),
+			('operator','resourcepack.view'),
 			('observer','dashboard.view'),('observer','node.view'),('observer','server.view'),('observer','console.read'),('observer','file.read'),
-			('observer','player.view'),('observer','plugin.view'),('observer','firewall.view'),('observer','task.view'),('observer','schedule.view'),('observer','alert.view')`,
+			('observer','player.view'),('observer','plugin.view'),('observer','firewall.view'),('observer','task.view'),('observer','schedule.view'),('observer','alert.view'),
+			('observer','resourcepack.view')`,
 		`CREATE TABLE IF NOT EXISTS user_permission_overrides (
 			user_id CHAR(32) CHARACTER SET ascii NOT NULL,
 			permission_code VARCHAR(64) CHARACTER SET ascii NOT NULL,
@@ -454,6 +457,27 @@ func (s *Store) initializeSchema(ctx context.Context) error {
 			KEY idx_net_game_observations_history (game_key, run_id, online_count),
 			CONSTRAINT fk_net_game_observations_run FOREIGN KEY (run_id) REFERENCES net_game_collection_runs(id) ON DELETE CASCADE,
 			CONSTRAINT fk_net_game_observations_game FOREIGN KEY (game_key) REFERENCES net_games(id) ON DELETE RESTRICT
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE IF NOT EXISTS user_player_bindings (
+			user_id CHAR(32) CHARACTER SET ascii NOT NULL,
+			player_uuid CHAR(36) CHARACTER SET ascii NOT NULL,
+			player_name VARCHAR(100) NOT NULL DEFAULT '',
+			bound_by_user_id CHAR(32) CHARACTER SET ascii NOT NULL DEFAULT '',
+			created_at DATETIME(6) NOT NULL,
+			updated_at DATETIME(6) NOT NULL,
+			PRIMARY KEY (user_id),
+			UNIQUE KEY uq_user_player_bindings_player (player_uuid),
+			KEY idx_user_player_bindings_bound_by (bound_by_user_id),
+			CONSTRAINT fk_user_player_bindings_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE IF NOT EXISTS ticket_grants (
+			user_id CHAR(32) CHARACTER SET ascii NOT NULL,
+			ticket_type VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT '*',
+			player_uuid CHAR(36) CHARACTER SET ascii NOT NULL DEFAULT '',
+			created_by_user_id CHAR(32) CHARACTER SET ascii NOT NULL DEFAULT '',
+			created_at DATETIME(6) NOT NULL,
+			PRIMARY KEY (user_id, ticket_type, player_uuid),
+			CONSTRAINT fk_ticket_grants_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 	}
 	for _, statement := range statements {

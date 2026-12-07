@@ -327,6 +327,7 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer));
           <div class="server-card-meta">
             <code>{{ row.server_id }}</code>
             <span>{{ serverKindLabel(row) }} · {{ row.platform || "paper" }}</span>
+            <div v-if="row.is_lobby" class="lobby-tag">主城</div>
           </div>
         </div>
         <div class="server-card-facts">
@@ -362,3 +363,15 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer));
     @submit="createServer"
   />
 </template>
+
+<style scoped>
+.lobby-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--el-color-warning-light-8, rgba(230, 162, 60, 0.16));
+  color: var(--el-color-warning-dark-2, #b88230);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+}
+</style>

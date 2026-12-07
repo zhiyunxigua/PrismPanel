@@ -4,7 +4,9 @@ plugins {
 
 dependencies {
     implementation(project(":core"))
-    compileOnly("net.md-5:bungeecord-proxy:1.21-R0.1-SNAPSHOT")
+    // 用 Maven Central 上的正式版 API：代码只依赖 net.md_5.bungee.api.*，
+    // 而 bungeecord-proxy 的 SNAPSHOT 已经不在旧仓库里了。
+    compileOnly("net.md-5:bungeecord-api:1.21-R0.3")
 }
 
 tasks.processResources {

@@ -22,12 +22,14 @@ type catalogServer struct {
 	Name     string `json:"name"`
 	Type     string `json:"type"`
 	Platform string `json:"platform"`
+	IsLobby  bool   `json:"is_lobby"`
 }
 
 type catalogInstance struct {
 	NodeID         string `json:"node_id"`
 	InstanceID     string `json:"instance_id"`
 	ServerID       string `json:"server_id"`
+	State          string `json:"state"`
 	ConfiguredPort int    `json:"configured_port"`
 	RuntimePort    *int   `json:"runtime_port"`
 }
@@ -64,10 +66,12 @@ func (s *Server) loadCatalog(ctx context.Context) ([]catalogNode, error) {
 					Name     string `json:"name"`
 					Type     string `json:"type"`
 					Platform string `json:"platform"`
+					IsLobby  bool   `json:"is_lobby"`
 				} `json:"servers"`
 				Instances []struct {
 					InstanceID     string `json:"instance_id"`
 					ServerID       string `json:"server_id"`
+					State          string `json:"state"`
 					ConfiguredPort int    `json:"configured_port"`
 					RuntimePort    *int   `json:"runtime_port"`
 				} `json:"instances"`
@@ -81,14 +85,14 @@ func (s *Server) loadCatalog(ctx context.Context) ([]catalogNode, error) {
 			for _, server := range payload.Servers {
 				result[target].Servers = append(result[target].Servers, catalogServer{
 					NodeID: result[target].ID, ServerID: server.ServerID, Name: server.Name,
-					Type: server.Type, Platform: server.Platform,
+					Type: server.Type, Platform: server.Platform, IsLobby: server.IsLobby,
 				})
 			}
 			for _, instance := range payload.Instances {
 				result[target].Instances = append(result[target].Instances, catalogInstance{
 					NodeID: result[target].ID, InstanceID: instance.InstanceID,
-					ServerID: instance.ServerID, ConfiguredPort: instance.ConfiguredPort,
-					RuntimePort: instance.RuntimePort,
+					ServerID: instance.ServerID, State: instance.State,
+					ConfiguredPort: instance.ConfiguredPort, RuntimePort: instance.RuntimePort,
 				})
 			}
 		}(index)
@@ -130,13 +134,27 @@ func resolveSelectedServers(
 	return result
 }
 
+type proxyCatalogTargets struct {
+	Servers []map[string]string
+	Lobby   []string
+}
+
 func resolveProxyBackends(catalog []catalogNode, rules []store.TargetRule) ([]map[string]string, error) {
+	targets, err := resolveProxyCatalog(catalog, rules)
+	if err != nil {
+		return nil, err
+	}
+	return targets.Servers, nil
+}
+
+func resolveProxyCatalog(catalog []catalogNode, rules []store.TargetRule) (proxyCatalogTargets, error) {
 	nodeDefaults, overrides := splitTargetRules(rules)
 	selectedServers := make(map[string]struct{})
+	lobbyServers := make(map[string]struct{})
 	for _, node := range catalog {
 		if node.Err != nil {
 			if targetRulesMaySelectNode(rules, node.ID) {
-				return nil, fmt.Errorf("selected backend node %s is unavailable: %w", node.ID, node.Err)
+				return proxyCatalogTargets{}, fmt.Errorf("selected backend node %s is unavailable: %w", node.ID, node.Err)
 			}
 			continue
 		}
@@ -144,16 +162,21 @@ func resolveProxyBackends(catalog []catalogNode, rules []store.TargetRule) ([]ma
 			if isProxyPlatform(server.Platform) {
 				continue
 			}
+			key := node.ID + "\x00" + server.ServerID
+			if server.IsLobby {
+				lobbyServers[key] = struct{}{}
+			}
 			selected := nodeDefaults[node.ID]
-			if value, exists := overrides[node.ID+"\x00"+server.ServerID]; exists {
+			if value, exists := overrides[key]; exists {
 				selected = value
 			}
 			if selected {
-				selectedServers[node.ID+"\x00"+server.ServerID] = struct{}{}
+				selectedServers[key] = struct{}{}
 			}
 		}
 	}
 	addresses := make([]map[string]string, 0)
+	lobby := make([]string, 0)
 	seen := make(map[string]string)
 	for _, node := range catalog {
 		if node.Err != nil {
@@ -161,10 +184,11 @@ func resolveProxyBackends(catalog []catalogNode, rules []store.TargetRule) ([]ma
 		}
 		host, err := nodeHost(node.BaseURL)
 		if err != nil {
-			return nil, err
+			return proxyCatalogTargets{}, err
 		}
 		for _, instance := range node.Instances {
-			if _, selected := selectedServers[node.ID+"\x00"+instance.ServerID]; !selected {
+			key := node.ID + "\x00" + instance.ServerID
+			if _, selected := selectedServers[key]; !selected {
 				continue
 			}
 			port := instance.ConfiguredPort
@@ -173,9 +197,12 @@ func resolveProxyBackends(catalog []catalogNode, rules []store.TargetRule) ([]ma
 			}
 			address := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 			if _, exists := seen[instance.InstanceID]; exists {
-				return nil, fmt.Errorf("duplicate proxy backend id %s across nodes", instance.InstanceID)
+				return proxyCatalogTargets{}, fmt.Errorf("duplicate proxy backend id %s across nodes", instance.InstanceID)
 			}
 			seen[instance.InstanceID] = address
+			if _, isLobby := lobbyServers[key]; isLobby && instance.State == "running" {
+				lobby = append(lobby, instance.InstanceID)
+			}
 		}
 	}
 	ids := make([]string, 0, len(seen))
@@ -186,7 +213,8 @@ func resolveProxyBackends(catalog []catalogNode, rules []store.TargetRule) ([]ma
 	for _, id := range ids {
 		addresses = append(addresses, map[string]string{"id": id, "address": seen[id]})
 	}
-	return addresses, nil
+	sort.Strings(lobby)
+	return proxyCatalogTargets{Servers: addresses, Lobby: lobby}, nil
 }
 
 func targetRulesMaySelectNode(rules []store.TargetRule, nodeID string) bool {

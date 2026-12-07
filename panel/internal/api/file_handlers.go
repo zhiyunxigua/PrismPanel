@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -151,8 +152,7 @@ func (s *Server) handleFileAuthorize(writer http.ResponseWriter, request *http.R
 	mustProxy := input.Scope == "file.create" || input.Scope == "file.move" || input.Scope == "file.copy" || input.Scope == "file.archive" ||
 		input.Scope == "file.extract" || input.Scope == "file.extract.status" || input.Scope == "file.delete" || input.Scope == "file.import" ||
 		input.Scope == "file.recycle.restore" || input.Scope == "file.recycle.delete" || input.Scope == "file.recycle.clear"
-	directSourceIP, directSourceKnown := s.directAccessSourceIP(request)
-	direct := err == nil && !input.ForceProxy && publicURL != "" && !mustProxy && directSourceKnown
+	direct := err == nil && !input.ForceProxy && publicURL != "" && !mustProxy
 
 	mutating := input.Scope == "file.edit" || input.Scope == "file.upload" || input.Scope == "file.import" ||
 		input.Scope == "file.upload.cancel" || input.Scope == "file.create" || input.Scope == "file.move" ||
@@ -188,24 +188,12 @@ func (s *Server) handleFileAuthorize(writer http.ResponseWriter, request *http.R
 			"expected_version": input.ExpectedVersion,
 			"operation_id":     operation.ID, "ttl_seconds": ttlSeconds,
 			"overwrite": input.Overwrite, "recursive": input.Recursive,
-			"chunked": input.Chunked,
+			"chunked":    input.Chunked,
+			"session_id": hex.EncodeToString(currentSession(request).TokenHash),
 		}
-		if direct {
-			ticketInput["source_ip"] = directSourceIP
-			ticketInput["session_id"] = hex.EncodeToString(currentSession(request).TokenHash)
-		}
-		issueTicket := func() error {
-			callContext, cancel := context.WithTimeout(request.Context(), 10*time.Second)
-			defer cancel()
-			return s.connections.Call(callContext, input.NodeID, "ticket.create", ticketInput, &issued)
-		}
-		err = issueTicket()
-		if err != nil && direct {
-			delete(ticketInput, "source_ip")
-			delete(ticketInput, "session_id")
-			direct = false
-			err = issueTicket()
-		}
+		callContext, cancel := context.WithTimeout(request.Context(), 10*time.Second)
+		err = s.connections.Call(callContext, input.NodeID, "ticket.create", ticketInput, &issued)
+		cancel()
 	}
 	detail := map[string]any{
 		"node_id": input.NodeID, "resource_type": input.ResourceType,
@@ -367,13 +355,42 @@ func (s *Server) handleFileProxy(writer http.ResponseWriter, request *http.Reque
 		request.Context(), nodeID, operation, request.Method, headers, request.Body, request.ContentLength,
 	)
 	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("file proxy request failed", "request_id", requestID(request), "node_id", nodeID, "operation", operation, "error", err)
+		}
 		writeRequestError(writer, err)
 		return
 	}
 	defer response.Body.Close()
+	if operation == "upload" {
+		const maxJSONResponse = 2 << 20
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxJSONResponse+1))
+		if readErr != nil || int64(len(body)) > maxJSONResponse {
+			if readErr == nil {
+				readErr = fmt.Errorf("响应超过 %d 字节", maxJSONResponse)
+			}
+			if s.logger != nil {
+				s.logger.Warn("file proxy response interrupted", "request_id", requestID(request), "node_id", nodeID, "operation", operation, "status", response.StatusCode, "error", readErr)
+			}
+			writeRequestError(writer, apiError("UPSTREAM_ERROR", "读取节点文件上传响应失败: "+readErr.Error()))
+			return
+		}
+		copyFileResponseHeaders(writer.Header(), response.Header)
+		writer.WriteHeader(response.StatusCode)
+		if _, writeErr := writer.Write(body); writeErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("file proxy response write failed", "request_id", requestID(request), "node_id", nodeID, "operation", operation, "error", writeErr)
+			}
+		}
+		return
+	}
 	copyFileResponseHeaders(writer.Header(), response.Header)
 	writer.WriteHeader(response.StatusCode)
-	_, _ = io.Copy(writer, response.Body)
+	if _, copyErr := io.Copy(writer, response.Body); copyErr != nil {
+		if s.logger != nil {
+			s.logger.Warn("file proxy response copy failed", "request_id", requestID(request), "node_id", nodeID, "operation", operation, "error", copyErr)
+		}
+	}
 }
 
 func proxyFileScope(operation, method string) string {

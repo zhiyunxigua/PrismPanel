@@ -39,6 +39,7 @@ type User struct {
 	Group          UserGroupSummary `json:"group"`
 	HasOverrides   bool             `json:"has_permission_overrides"`
 	ActiveSessions int              `json:"active_sessions"`
+	PlayerBinding  *PlayerBinding   `json:"player_binding,omitempty"`
 }
 
 func (u User) IsSuperAdmin() bool {

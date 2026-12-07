@@ -6,10 +6,19 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 public final class PrismSpigot extends JavaPlugin {
     private PrismCore core;
+    private SpigotHubService hubService;
 
     @Override
     public void onEnable() {
         SpigotLogger logger = new SpigotLogger(getLogger());
+        hubService = new SpigotHubService(this, logger);
+        if (getCommand("hub") != null) {
+            getCommand("hub").setExecutor(new SpigotHubCommand(hubService));
+        } else {
+            getLogger().warning("Prism hub command is missing from plugin.yml.");
+        }
+        Bukkit.getPluginManager().registerEvents(hubService, this);
+
         SpigotTelemetry telemetry = new SpigotTelemetry();
         SpigotOperatorRegistry operators = new SpigotOperatorRegistry(this, logger);
         core = PrismCore.create(
@@ -34,6 +43,10 @@ public final class PrismSpigot extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        if (hubService != null) {
+            hubService.close();
+            hubService = null;
+        }
         if (core != null) {
             core.close();
             core = null;

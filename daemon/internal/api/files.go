@@ -249,7 +249,7 @@ func (s *Server) handleFileUpload(writer http.ResponseWriter, request *http.Requ
 	if rawOffset := strings.TrimSpace(request.Header.Get(uploadOffsetHeader)); rawOffset != "" {
 		offset, offsetErr := strconv.ParseInt(rawOffset, 10, 64)
 		final, finalErr := strconv.ParseBool(strings.TrimSpace(request.Header.Get(uploadFinalHeader)))
-		if offsetErr != nil || finalErr != nil || request.ContentLength < 0 || request.ContentLength > fileservice.UploadChunkSize || request.ContentLength > created.MaxBytes {
+		if offsetErr != nil || finalErr != nil || request.ContentLength < 0 || request.ContentLength > s.files.UploadChunkSize() || request.ContentLength > created.MaxBytes {
 			err = apperr.New("INVALID_REQUEST", "invalid chunked upload request")
 		} else {
 			var entry fileservice.Entry
@@ -640,7 +640,7 @@ func (s *Server) consumeFileTicket(request *http.Request, scope string, target f
 		return ticket.Ticket{}, apperr.New("UNAUTHENTICATED", "缺少文件临时凭证")
 	}
 	token := strings.TrimSpace(strings.TrimPrefix(authorization, "Bearer "))
-	return s.tickets.ConsumeRestrictedFrom(token, scope, target.Type, target.ID, relative, request.Method, s.requestSourceIP(request))
+	return s.tickets.ConsumeRestricted(token, scope, target.Type, target.ID, relative, request.Method)
 }
 
 func fileTarget(request *http.Request) (fileservice.Target, string) {

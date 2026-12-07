@@ -24,30 +24,34 @@ import (
 	panelnodes "PrismPanel/internal/nodes"
 	"PrismPanel/internal/playerdata"
 	panelplugins "PrismPanel/internal/plugins"
+	"PrismPanel/internal/resourcepacks"
 	"PrismPanel/internal/schedule"
 	"PrismPanel/internal/store"
 	"PrismPanel/internal/winappupdates"
 )
 
 type Server struct {
-	config      config.Config
-	connections *daemon.Manager
-	auth        *auth.Service
-	store       *store.Store
-	nodes       *panelnodes.Service
-	metrics     *panelmetrics.Store
-	plugins     *panelplugins.Repository
-	winApp      *winappupdates.Repository
-	netGames    *netgames.Service
-	scheduler   *schedule.Service
-	playerData  *playerdata.Client
-	fileProxies *fileProxyStore
-	http        *http.Server
-	logger      *slog.Logger
-	proxySyncMu sync.Mutex
-	operatorMu  sync.Mutex
-	fileSyncMu  sync.RWMutex
-	fileSync    map[string]*fileSyncTask
+	config        config.Config
+	connections   *daemon.Manager
+	auth          *auth.Service
+	store         *store.Store
+	nodes         *panelnodes.Service
+	metrics       *panelmetrics.Store
+	plugins       *panelplugins.Repository
+	winApp        *winappupdates.Repository
+	netGames      *netgames.Service
+	scheduler     *schedule.Service
+	playerData    *playerdata.Client
+	resourcePacks *resourcepacks.Service
+	fileProxies   *fileProxyStore
+	http          *http.Server
+	logger        *slog.Logger
+	proxySyncMu   sync.Mutex
+	operatorMu    sync.Mutex
+	lobbyMu       sync.Mutex
+	lobbyCache    map[string][]string
+	fileSyncMu    sync.RWMutex
+	fileSync      map[string]*fileSyncTask
 }
 
 type response struct {
@@ -68,22 +72,36 @@ func NewServer(
 	winAppRepository *winappupdates.Repository,
 	netGameService *netgames.Service,
 	scheduler *schedule.Service,
+	resourcePackService *resourcepacks.Service,
 	logger *slog.Logger,
 ) *Server {
 	server := &Server{
 		config: cfg, auth: authService, store: repository, connections: connectionManager,
 		nodes: nodeService, metrics: metricStore, plugins: pluginRepository, winApp: winAppRepository, netGames: netGameService,
 		scheduler: scheduler, playerData: playerdata.NewClient(cfg.PlayerData.BaseURL, cfg.PlayerData.Token), fileProxies: newFileProxyStore(), logger: logger,
-		fileSync: make(map[string]*fileSyncTask),
+		resourcePacks: resourcePackService,
+		fileSync:      make(map[string]*fileSyncTask),
+		lobbyCache:    make(map[string][]string),
 	}
 	connectionManager.AddStatusCallback(func(_ string, status daemon.RuntimeStatus) {
 		if status.State == "ONLINE" {
 			go server.reconcileAllProxies(context.Background())
+			go server.reconcileLobbyCatalog(context.Background())
 			go server.reconcileOperators(context.Background())
 		}
 	})
 	go server.reconcileAllProxies(context.Background())
+	go server.reconcileLobbyCatalog(context.Background())
 	go server.reconcileOperators(context.Background())
+	go func() {
+		// Daemon-initiated starts and restarts do not notify the panel, so refresh
+		// proxy backends periodically; stopped lobbies must leave the join list.
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			server.reconcileAllProxies(context.Background())
+		}
+	}()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/auth/status", server.handleAuthStatus)
 	mux.HandleFunc("/api/v1/auth/login", server.handleLogin)
@@ -125,7 +143,15 @@ func NewServer(
 	mux.HandleFunc("/api/v1/net-games/", server.requirePermission("dashboard.view", server.handleNetGame))
 	mux.HandleFunc("/api/v1/user/preferences/net-games", server.requirePermission("dashboard.view", server.handleNetGamePreference))
 	mux.HandleFunc("/api/v1/players/transfer", server.requireAuth(server.handlePlayerTransfer))
+	mux.HandleFunc("/api/v1/playerdata/profile", server.requirePermission("player.view", server.handlePlayerDataProfile))
+	mux.HandleFunc("/api/v1/playerdata/players/", server.requirePermission("player.view", server.handlePlayerDataPlayer))
+	mux.HandleFunc("/api/v1/playerdata/orders/notify-ship", server.requirePermission("playerdata.ship", server.handlePlayerDataNotifyShip))
 	mux.HandleFunc("/api/v1/mail/send", server.requirePermission("mail.send", server.handleMailSend))
+	mux.HandleFunc("/api/v1/tickets", server.requireAuth(server.handleTickets))
+	mux.HandleFunc("/api/v1/tickets/", server.requireAuth(server.handleTicket))
+	mux.HandleFunc("/api/v1/ticket-grants", server.requireAuth(server.handleTicketGrants))
+	mux.HandleFunc("/api/v1/ticket-grants/", server.requireAuth(server.handleTicketGrants))
+	mux.HandleFunc("/api/v1/player-bindings", server.requireAuth(server.handlePlayerBindings))
 	mux.HandleFunc("/api/v1/operators", server.requireSuperAdmin(server.handleOperators))
 	mux.HandleFunc("/api/v1/operators/", server.requireSuperAdmin(server.handleOperator))
 	mux.HandleFunc("/api/v1/winapp/update", server.handleWinAppUpdate)
@@ -133,6 +159,9 @@ func NewServer(
 	mux.HandleFunc("/api/v1/winapp/releases/", server.handleWinAppReleaseDownload)
 	mux.HandleFunc("/api/v1/firewall/nodes", server.requireAuth(server.handleFirewall))
 	mux.HandleFunc("/api/v1/firewall/nodes/", server.requireAuth(server.handleFirewall))
+	mux.HandleFunc("/api/v1/resource-packs/settings", server.requireAuth(server.handleResourcePacks))
+	mux.HandleFunc("/api/v1/resource-packs/builds", server.requireAuth(server.handleResourcePacks))
+	mux.HandleFunc("/api/v1/resource-packs/builds/", server.requireAuth(server.handleResourcePacks))
 	mux.HandleFunc("/api/v1/files/authorize", server.requireAuth(server.handleFileAuthorize))
 	mux.HandleFunc("/api/v1/files/export", server.requireAuth(server.handleFileExport))
 	mux.HandleFunc("/api/v1/files/proxy/", server.requireAuth(server.handleFileProxy))

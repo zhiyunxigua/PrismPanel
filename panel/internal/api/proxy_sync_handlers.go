@@ -178,7 +178,7 @@ func (s *Server) syncProxy(ctx context.Context, nodeID, serverID string) (json.R
 	if err != nil {
 		return nil, err
 	}
-	servers, err := resolveProxyBackends(catalog, rules)
+	servers, err := resolveProxyCatalog(catalog, rules)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +186,8 @@ func (s *Server) syncProxy(ctx context.Context, nodeID, serverID string) (json.R
 	err = s.connections.Call(ctx, nodeID, "proxy.backends.sync", map[string]any{
 		"instance_id": serverID,
 		"revision":    time.Now().UnixNano(),
-		"servers":     servers,
+		"servers":     servers.Servers,
+		"lobby":       servers.Lobby,
 	}, &status)
 	return status, err
 }

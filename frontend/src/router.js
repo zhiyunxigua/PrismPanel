@@ -14,10 +14,13 @@ const ServersView = () => import("./views/ServersView.vue");
 const ServerDetailView = () => import("./views/ServerDetailView.vue");
 const ScheduledTasksView = () => import("./views/ScheduledTasksView.vue");
 const PluginsView = () => import("./views/PluginsView.vue");
+const ResourcePacksView = () => import("./views/ResourcePacksView.vue");
 const NetGamesView = () => import("./views/NetGamesView.vue");
 const FirewallView = () => import("./views/FirewallView.vue");
 const WinAppUpdatesView = () => import("./views/WinAppUpdatesView.vue");
 const MailView = () => import("./views/MailView.vue");
+const PlayerDataView = () => import("./views/PlayerDataView.vue");
+const TicketsView = () => import("./views/TicketsView.vue");
 
 const routes = [
   {
@@ -69,10 +72,28 @@ const routes = [
         meta: { title: "插件", permission: "plugin.view" },
       },
       {
+        path: "resource-packs",
+        name: "resource-packs",
+        component: ResourcePacksView,
+        meta: { title: "资源包", permission: "resourcepack.view" },
+      },
+      {
         path: "mail",
         name: "mail",
         component: MailView,
         meta: { title: "邮件", permission: "mail.send", feature: "mail" },
+      },
+      {
+        path: "player-data",
+        name: "player-data",
+        component: PlayerDataView,
+        meta: { title: "玩家数据中心", permission: "player.view" },
+      },
+      {
+        path: "tickets",
+        name: "tickets",
+        component: TicketsView,
+        meta: { title: "工单" },
       },
       {
         path: "net-games",

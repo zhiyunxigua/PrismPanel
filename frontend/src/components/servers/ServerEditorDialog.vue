@@ -30,6 +30,7 @@ const form = reactive({
   platform: "paper",
   serverId: "",
   name: "",
+  isLobby: false,
   workspace: "",
   port: 25565,
   rootPath: "",
@@ -161,6 +162,7 @@ function resetForm() {
     platform: source?.platform || "paper",
     serverId: source?.server_id || "",
     name: source?.name || "",
+    isLobby: Boolean(source?.is_lobby),
     workspace: source?.workspace || "",
     port: source?.port || 25565,
     rootPath: source?.root_path || "",
@@ -291,6 +293,7 @@ async function submit() {
     platform: form.platform,
     server_id: form.serverId,
     name: form.name.trim(),
+    is_lobby: form.kind === "proxy" ? false : form.isLobby,
     process: {
       start_command: form.startCommand.trim(),
       stop_command: form.stopCommand.trim(),
@@ -363,6 +366,13 @@ async function submit() {
           <el-input v-model="form.name" maxlength="100" placeholder="生存服" />
         </el-form-item>
       </div>
+
+      <el-form-item v-if="form.kind !== 'proxy'" label="主城">
+        <div class="switch-row">
+          <el-checkbox v-model="form.isLobby">标记为主城</el-checkbox>
+          <small class="form-help">玩家进入代理时会被送到主城；多个主城时选择在线人数最少的，已停止的主城会被跳过。</small>
+        </div>
+      </el-form-item>
 
       <template v-if="form.kind !== 'mirror'">
         <el-form-item label="工作目录">

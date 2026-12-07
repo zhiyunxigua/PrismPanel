@@ -73,3 +73,61 @@ func TestResolveProxyBackendsRejectsPartialSnapshotForSelectedOfflineNode(t *tes
 		t.Fatal("expected selected offline node to block synchronization")
 	}
 }
+
+func TestResolveProxyCatalogOnlyIncludesRunningLobbies(t *testing.T) {
+	catalog := []catalogNode{{
+		ID: "node-a", BaseURL: "http://10.0.0.1:24444",
+		Servers: []catalogServer{
+			{NodeID: "node-a", ServerID: "lobby", Platform: "paper", IsLobby: true},
+			{NodeID: "node-a", ServerID: "survival", Platform: "paper"},
+		},
+		Instances: []catalogInstance{
+			{NodeID: "node-a", InstanceID: "lobby_1", ServerID: "lobby", State: "running", ConfiguredPort: 25565},
+			{NodeID: "node-a", InstanceID: "lobby_2", ServerID: "lobby", State: "stopped", ConfiguredPort: 25566},
+			{NodeID: "node-a", InstanceID: "survival", ServerID: "survival", State: "running", ConfiguredPort: 25567},
+		},
+	}}
+	targets, err := resolveProxyCatalog(catalog, []store.TargetRule{{NodeID: "node-a", Enabled: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets.Servers) != 3 {
+		t.Fatalf("expected all backends to stay registered, got %#v", targets.Servers)
+	}
+	if len(targets.Lobby) != 1 || targets.Lobby[0] != "lobby_1" {
+		t.Fatalf("expected only the running lobby, got %#v", targets.Lobby)
+	}
+}
+
+func TestLobbyInstanceIDsIncludeStoppedInstances(t *testing.T) {
+	node := catalogNode{
+		ID:      "node-a",
+		Servers: []catalogServer{{NodeID: "node-a", ServerID: "lobby", IsLobby: true}},
+		Instances: []catalogInstance{
+			{NodeID: "node-a", InstanceID: "lobby_1", ServerID: "lobby", State: "running"},
+			{NodeID: "node-a", InstanceID: "lobby_2", ServerID: "lobby", State: "stopped"},
+		},
+	}
+	instances := lobbyInstanceIDs(node)
+	if len(instances) != 2 || instances[0] != "lobby_1" || instances[1] != "lobby_2" {
+		t.Fatalf("expected every lobby instance in the environment list, got %#v", instances)
+	}
+}
+
+func TestMergeLobbyInstancesKeepsOfflineNodeCache(t *testing.T) {
+	server := &Server{lobbyCache: map[string][]string{"node-b": {"lobby_b"}}}
+	catalog := []catalogNode{
+		{
+			ID:      "node-a",
+			Servers: []catalogServer{{NodeID: "node-a", ServerID: "lobby", IsLobby: true}},
+			Instances: []catalogInstance{
+				{NodeID: "node-a", InstanceID: "lobby_a", ServerID: "lobby"},
+			},
+		},
+		{ID: "node-b", Err: errors.New("offline")},
+	}
+	instances := server.mergeLobbyInstances(catalog)
+	if len(instances) != 2 || instances[0] != "lobby_a" || instances[1] != "lobby_b" {
+		t.Fatalf("expected the offline node cache to be retained, got %#v", instances)
+	}
+}

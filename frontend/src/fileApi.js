@@ -241,7 +241,8 @@ function isRetryableUploadError(error) {
   if (!(error instanceof ApiError)) return false;
   return error.retryable || error.status === 0 || error.status === 408 || error.status === 425 ||
     error.status === 429 || [502, 503, 504].includes(error.status) || error.code === "TICKET_EXPIRED" ||
-    error.code === "UNAUTHENTICATED" || error.code === "UPLOAD_OFFSET_MISMATCH";
+    error.code === "UNAUTHENTICATED" || error.code === "UPLOAD_OFFSET_MISMATCH" ||
+    error.code === "INVALID_RESPONSE";
 }
 
 function parseXHRHeaders(raw) {
@@ -322,11 +323,54 @@ function credentialsFor(grant) {
 }
 
 async function decodeJSON(response) {
+  const requestId = response.headers.get("X-Request-ID") || "";
+  const contentType = response.headers.get("Content-Type") || "未知";
+  let raw;
+  try {
+    raw = await response.text();
+  } catch (error) {
+    throw new ApiError(
+      "INVALID_RESPONSE",
+      `节点响应读取失败（HTTP ${response.status || 0}）`,
+      response.status,
+      requestId,
+      { retryable: true, details: [error?.message || "响应流读取失败", `Content-Type: ${contentType}`] },
+    );
+  }
+  if (!raw.trim()) {
+    throw new ApiError(
+      "INVALID_RESPONSE",
+      `节点返回空响应（HTTP ${response.status || 0}）`,
+      response.status,
+      requestId,
+      { retryable: true, details: [`Content-Type: ${contentType}`] },
+    );
+  }
   let payload;
   try {
-    payload = await response.json();
-  } catch {
-    throw new ApiError("INVALID_RESPONSE", "节点返回了无法识别的响应", response.status);
+    payload = JSON.parse(raw);
+  } catch (error) {
+    const preview = raw.trim().replace(/\s+/g, " ").slice(0, 1000);
+    throw new ApiError(
+      "INVALID_RESPONSE",
+      `节点返回了无法识别的响应（HTTP ${response.status || 0}）`,
+      response.status,
+      requestId,
+      {
+        retryable: true,
+        details: [`Content-Type: ${contentType}`, `响应片段: ${preview}`, error?.message || "JSON 解析失败"],
+      },
+    );
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || typeof payload.success !== "boolean") {
+    const preview = raw.trim().replace(/\s+/g, " ").slice(0, 1000);
+    throw new ApiError(
+      "INVALID_RESPONSE",
+      `节点返回的 JSON 结构无效（HTTP ${response.status || 0}）`,
+      response.status,
+      requestId,
+      { retryable: true, details: [`Content-Type: ${contentType}`, `响应片段: ${preview}`] },
+    );
   }
   if (!response.ok || !payload.success) {
     const error = payload.error || {};
@@ -334,7 +378,7 @@ async function decodeJSON(response) {
       error.code || "REQUEST_FAILED",
       error.message || "文件操作失败",
       response.status,
-      payload.request_id || response.headers.get("X-Request-ID") || "",
+      payload.request_id || requestId,
       error,
     );
   }

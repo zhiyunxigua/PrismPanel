@@ -1,7 +1,8 @@
-<script setup>
+﻿<script setup>
 import { computed, onMounted, reactive, ref } from "vue";
 import {
   KeyRound,
+  Link2,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -42,6 +43,9 @@ const selectedPermissions = ref([]);
 const apiKeyDialogOpen = ref(false);
 const apiKeyUser = ref(null);
 const apiKeyValue = ref("");
+const bindingDialogOpen = ref(false);
+const bindingUser = ref(null);
+const bindingForm = reactive({ playerUUID: "", playerName: "", looking: false, saving: false });
 
 const isSuperAdmin = computed(() => sessionState.user?.group_code === "super_admin");
 const isAdmin = computed(() => sessionState.user?.group_code === "admin");
@@ -336,7 +340,75 @@ function command(action, user) {
   if (action === "reset") resetPassword(user);
   if (action === "revoke") revokeSessions(user);
   if (action === "api-key") manageAPIKey(user);
+  if (action === "binding") openBinding(user);
   if (action === "delete") remove(user);
+}
+
+function openBinding(user) {
+  bindingUser.value = user;
+  Object.assign(bindingForm, {
+    playerUUID: user.player_binding?.player_uuid || "",
+    playerName: user.player_binding?.player_name || "",
+    looking: false,
+    saving: false,
+  });
+  bindingDialogOpen.value = true;
+}
+
+async function lookupBindingPlayer() {
+  const value = bindingForm.playerUUID.trim();
+  if (!value || bindingForm.looking) return;
+  bindingForm.looking = true;
+  try {
+    const profile = await request(`/api/v1/playerdata/profile?by=uuid&value=${encodeURIComponent(value)}`);
+    bindingForm.playerUUID = profile?.uuid || value;
+    bindingForm.playerName = profile?.name || "";
+    if (!bindingForm.playerName) ElMessage.warning("已找到玩家，但玩家还没有设置游戏昵称");
+  } catch (error) {
+    ElMessage.error(error.message || "查询玩家失败");
+  } finally {
+    bindingForm.looking = false;
+  }
+}
+
+async function saveBinding() {
+  if (!bindingUser.value || !bindingForm.playerUUID.trim() || bindingForm.saving) return;
+  bindingForm.saving = true;
+  try {
+    await request("/api/v1/player-bindings", {
+      method: "PUT",
+      body: JSON.stringify({ user_id: bindingUser.value.id, player_uuid: bindingForm.playerUUID.trim() }),
+    });
+    ElMessage.success("玩家绑定已保存");
+    bindingDialogOpen.value = false;
+    await load();
+  } catch (error) {
+    ElMessage.error(error.message || "保存绑定失败");
+  } finally {
+    bindingForm.saving = false;
+  }
+}
+
+async function unbindPlayer() {
+  if (!bindingUser.value || bindingForm.saving) return;
+  try {
+    await ElMessageBox.confirm(`解除“${bindingUser.value.display_name}”的玩家绑定？`, "解除绑定", {
+      type: "warning", confirmButtonText: "解除", cancelButtonText: "取消",
+    });
+  } catch {
+    return;
+  }
+  bindingForm.saving = true;
+  try {
+    await request(`/api/v1/player-bindings?user_id=${encodeURIComponent(bindingUser.value.id)}`, { method: "DELETE" });
+    ElMessage.success("已解除绑定");
+    bindingDialogOpen.value = false;
+    await load();
+  } catch (error) {
+    ElMessage.error(error.message || "解除绑定失败");
+  } finally {
+    bindingForm.saving = false;
+  }
 }
 
 function canManage(user, permission) {
@@ -434,6 +506,15 @@ onMounted(load);
             </el-tag>
           </template>
         </el-table-column>
+        <el-table-column label="绑定玩家" min-width="180">
+          <template #default="{ row }">
+            <div v-if="row.player_binding" class="binding-cell">
+              <strong>{{ row.player_binding.player_name || "未命名玩家" }}</strong>
+              <small class="binding-uuid">{{ row.player_binding.player_uuid }}</small>
+            </div>
+            <span v-else class="muted-text">未绑定</span>
+          </template>
+        </el-table-column>
         <el-table-column label="状态" width="100">
           <template #default="{ row }">
             <span class="account-status" :class="row.status">
@@ -458,6 +539,9 @@ onMounted(load);
                   </el-dropdown-item>
                   <el-dropdown-item v-if="isSuperAdmin" command="permissions">
                     <ShieldCheck :size="16" />个人权限
+                  </el-dropdown-item>
+                  <el-dropdown-item v-if="canManage(row, 'user.update')" command="binding">
+                    <Link2 :size="16" />绑定玩家
                   </el-dropdown-item>
                   <el-dropdown-item v-if="canManage(row, 'user.password.reset')" command="reset">
                     <KeyRound :size="16" />重置密码
@@ -575,6 +659,29 @@ onMounted(load);
     </template>
   </el-dialog>
 
+  <el-dialog
+    v-model="bindingDialogOpen"
+    :title="`${bindingUser?.display_name || '用户'} · 绑定玩家`"
+    width="520px"
+  >
+    <el-form label-position="top">
+      <el-form-item label="玩家 UUID">
+        <el-input v-model="bindingForm.playerUUID" placeholder="输入 PlayerData 玩家 UUID">
+          <template #append>
+            <el-button :loading="bindingForm.looking" @click="lookupBindingPlayer">查询</el-button>
+          </template>
+        </el-input>
+      </el-form-item>
+    </el-form>
+    <p v-if="bindingForm.playerName" class="binding-preview">玩家：{{ bindingForm.playerName }}</p>
+    <p class="muted-text">一个面板用户只能绑定一个玩家，一个玩家也只能绑定一个面板用户。绑定后才能作为工单负责人。</p>
+    <template #footer>
+      <el-button v-if="bindingUser?.player_binding" type="danger" plain :loading="bindingForm.saving" @click="unbindPlayer">解除绑定</el-button>
+      <el-button @click="bindingDialogOpen = false">取消</el-button>
+      <el-button type="primary" :loading="bindingForm.saving" :disabled="!bindingForm.playerUUID.trim()" @click="saveBinding">保存</el-button>
+    </template>
+  </el-dialog>
+
   <el-dialog v-model="apiKeyDialogOpen" title="API Key 已生成" width="560px">
     <p>该 Key 只显示这一次，请立即复制并保存到外部服务的安全配置中。</p>
     <el-input :model-value="apiKeyValue" readonly>
@@ -587,3 +694,8 @@ onMounted(load);
     </template>
   </el-dialog>
 </template>
+<style scoped>
+.binding-cell { display: flex; flex-direction: column; gap: 2px; }
+.binding-uuid { color: var(--app-text-muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+.binding-preview { margin: 0 0 8px; font-size: 13px; }
+</style>

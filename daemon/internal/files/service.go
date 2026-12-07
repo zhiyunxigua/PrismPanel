@@ -79,6 +79,7 @@ type Service struct {
 	maxUpload          int64
 	maxExtract         int64
 	maxArchiveDownload int64
+	uploadChunkSize    int64
 	transfers          chan struct{}
 	uploadMu           sync.Mutex
 	uploads            map[string]*uploadState
@@ -104,13 +105,28 @@ type UploadStatus struct {
 }
 
 func NewService(servers *serverservice.Service, processManager *supervisor.Manager, deployments *deployment.Manager, maxEdit, maxUpload, maxExtract, maxArchiveDownload int64, concurrentTransfers int) *Service {
+	return NewServiceWithChunkSize(servers, processManager, deployments, maxEdit, maxUpload, maxExtract, maxArchiveDownload, UploadChunkSize, concurrentTransfers)
+}
+
+func NewServiceWithChunkSize(servers *serverservice.Service, processManager *supervisor.Manager, deployments *deployment.Manager, maxEdit, maxUpload, maxExtract, maxArchiveDownload, uploadChunkSize int64, concurrentTransfers int) *Service {
+	if uploadChunkSize <= 0 {
+		uploadChunkSize = UploadChunkSize
+	}
 	return &Service{
 		servers: servers, supervisor: processManager, deployments: deployments,
 		maxEdit: maxEdit, maxUpload: maxUpload, maxExtract: maxExtract, maxArchiveDownload: maxArchiveDownload,
-		transfers: make(chan struct{}, concurrentTransfers),
-		uploads:   make(map[string]*uploadState),
-		extracts:  make(map[string]*ExtractTask),
+		uploadChunkSize: uploadChunkSize,
+		transfers:       make(chan struct{}, concurrentTransfers),
+		uploads:         make(map[string]*uploadState),
+		extracts:        make(map[string]*ExtractTask),
 	}
+}
+
+func (s *Service) UploadChunkSize() int64 {
+	if s.uploadChunkSize > 0 {
+		return s.uploadChunkSize
+	}
+	return UploadChunkSize
 }
 
 func (s *Service) List(target Target, directories []DirectoryRequest, includeHidden bool) ([]DirectoryResult, error) {
@@ -439,11 +455,12 @@ func (s *Service) UploadChunk(target Target, relative string, source io.Reader, 
 	}
 	defer s.releaseTransfer()
 
-	chunk, err := io.ReadAll(io.LimitReader(source, UploadChunkSize+1))
+	chunkSize := s.UploadChunkSize()
+	chunk, err := io.ReadAll(io.LimitReader(source, chunkSize+1))
 	if err != nil {
 		return Entry{}, 0, apperr.Wrap("FILE_WRITE_FAILED", "上传分块读取失败", err)
 	}
-	if int64(len(chunk)) > UploadChunkSize || int64(len(chunk)) > expectedSize-offset {
+	if int64(len(chunk)) > chunkSize || int64(len(chunk)) > expectedSize-offset {
 		return Entry{}, 0, apperr.New("FILE_SIZE_MISMATCH", "上传分块大小无效")
 	}
 	nextOffset := offset + int64(len(chunk))

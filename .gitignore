@@ -3,6 +3,7 @@
 /.idea/
 dist/
 /release/
+/build/
 
 *.iml
 *.ipr

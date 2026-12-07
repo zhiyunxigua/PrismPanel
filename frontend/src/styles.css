@@ -1343,7 +1343,6 @@ html.dark .overview-node,
 html.dark .server-group-card,
 html.dark .server-card,
 html.dark .instance-card,
-html.dark .code-editor,
 html.dark .metric-chart,
 html.dark .file-manager,
 html.dark .explorer-pane,
@@ -1485,12 +1484,6 @@ html.dark .file-context-menu { color: var(--app-text); background: var(--app-sur
 html.dark .file-context-menu button:hover:not(:disabled) { color: var(--app-text); background: var(--app-surface-hover); }
 html.dark .file-context-menu button.danger { color: #efa49b; }
 html.dark .file-context-separator { background: var(--app-border-soft); }
-html.dark .code-editor .cm-editor,
-html.dark .code-editor .cm-scroller,
-html.dark .code-editor .cm-gutters { color: #d8e2dc; background: #161c18; }
-html.dark .code-editor .cm-gutters { border-color: #313b35; }
-html.dark .code-editor .cm-activeLine,
-html.dark .code-editor .cm-activeLineGutter { background: #202a24; }
 html.dark .metric-grid-line,
 html.dark .chart-grid line { stroke: #344039; }
 html.dark .axis-labels { fill: var(--app-text-muted); }

@@ -50,6 +50,8 @@ func writeRequestError(writer http.ResponseWriter, err error) {
 			status = http.StatusServiceUnavailable
 		case "PLAYERDATA_ERROR":
 			status = http.StatusBadGateway
+		case "UPSTREAM_ERROR":
+			status = http.StatusBadGateway
 		}
 		writeJSON(writer, status, response{Success: false, Error: panelError})
 		return

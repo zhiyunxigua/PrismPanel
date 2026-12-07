@@ -80,9 +80,11 @@ func (m *Manager) startSession(cfg model.InstanceConfig, pluginToken string) (*s
 		PluginToken:      pluginToken,
 		OrphanTimeoutSec: m.config.Process.SessionOrphanTimeoutSec,
 		Env: map[string]string{
-			"PRISM_DAEMON_WS":    m.pluginWebSocketURL(),
-			"PRISM_INSTANCE_ID":  cfg.InstanceID,
-			"PRISM_PLUGIN_TOKEN": pluginToken,
+			"PRISM_DAEMON_WS":     m.pluginWebSocketURL(),
+			"PRISM_INSTANCE_ID":   cfg.InstanceID,
+			"PRISM_PLUGIN_TOKEN":  pluginToken,
+			"PRISM_IS_LOBBY":      boolEnv(cfg.IsLobby),
+			"PRISM_LOBBY_SERVERS": m.lobbyEnvValue(),
 		},
 	})
 	if err != nil {

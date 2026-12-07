@@ -14,6 +14,7 @@ public final class PrismVelocity {
     private final ProxyServer proxy;
     private final Logger platformLogger;
     private PrismCore core;
+    private VelocityLobbyRouter lobbyRouter;
 
     @Inject
     public PrismVelocity(ProxyServer proxy, Logger logger) {
@@ -24,23 +25,32 @@ public final class PrismVelocity {
     @Subscribe
     public void onProxyInitialize(ProxyInitializeEvent event) {
         VelocityLogger logger = new VelocityLogger(platformLogger);
+        VelocityBackendRegistry backendRegistry = new VelocityBackendRegistry(proxy);
         core = PrismCore.create(
                 "velocity",
                 logger,
                 new VelocityScheduler(proxy, this),
                 new VelocityTelemetry(proxy),
-                new VelocityBackendRegistry(proxy),
+                backendRegistry,
                 new VelocityPlayerTransfer(proxy)
         ).orElse(null);
         if (core == null) {
             platformLogger.info("Prism daemon environment is unavailable; integration is disabled.");
             return;
         }
+        lobbyRouter = new VelocityLobbyRouter(proxy, backendRegistry, logger);
+        proxy.getEventManager().register(this, lobbyRouter);
+        proxy.getChannelRegistrar().register(VelocityLobbyRouter.HUB_CHANNEL);
         core.start();
     }
 
     @Subscribe
     public void onProxyShutdown(ProxyShutdownEvent event) {
+        if (lobbyRouter != null) {
+            proxy.getChannelRegistrar().unregister(VelocityLobbyRouter.HUB_CHANNEL);
+            proxy.getEventManager().unregisterListener(this, lobbyRouter);
+            lobbyRouter = null;
+        }
         if (core != null) {
             core.close();
             core = null;

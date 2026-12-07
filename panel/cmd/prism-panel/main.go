@@ -22,6 +22,7 @@ import (
 	"PrismPanel/internal/netgames"
 	"PrismPanel/internal/nodes"
 	panelplugins "PrismPanel/internal/plugins"
+	"PrismPanel/internal/resourcepacks"
 	"PrismPanel/internal/schedule"
 	"PrismPanel/internal/secret"
 	"PrismPanel/internal/store"
@@ -94,6 +95,12 @@ func run() error {
 	}
 	netGameService, err := netgames.NewService(
 		repository, masterKey, filepath.Join(filepath.Dir(cfg.Security.MasterKeyFile), "net-games"), slog.Default(),
+	)
+	if err != nil {
+		return err
+	}
+	resourcePackService, err := resourcepacks.NewService(
+		filepath.Join(filepath.Dir(cfg.Security.MasterKeyFile), "resource-packs"), masterKey, slog.Default(),
 	)
 	if err != nil {
 		return err
@@ -177,7 +184,7 @@ func run() error {
 	scheduler.Start(ctx)
 	httpServer := api.NewServer(
 		cfg, authService, repository, nodeService, connectionManager, metricStore,
-		pluginRepository, winAppRepository, netGameService, scheduler, slog.Default(),
+		pluginRepository, winAppRepository, netGameService, scheduler, resourcePackService, slog.Default(),
 	)
 	serverError := make(chan error, 1)
 	go func() {

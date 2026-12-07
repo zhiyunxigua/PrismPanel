@@ -18,6 +18,13 @@ const (
 	StateFailed    State = "failed"
 )
 
+// Inactive reports whether the instance has no live process behind it. A
+// failed instance has already lost its session, so lifecycle gates that only
+// need "not running" (server deletion, stopped file mutation) accept it.
+func (s State) Inactive() bool {
+	return s == StateStopped || s == StateFailed
+}
+
 type ConsoleLine struct {
 	Type       string    `json:"type"`
 	InstanceID string    `json:"instance_id"`

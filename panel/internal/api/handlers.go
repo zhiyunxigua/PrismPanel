@@ -107,6 +107,7 @@ func (s *Server) handleServers(writer http.ResponseWriter, request *http.Request
 			}
 		}
 		go s.reconcileAllProxies(context.Background())
+		go s.reconcileLobbyCatalog(context.Background())
 		writeSuccess(writer, map[string]any{
 			"server":                 result,
 			"auto_install":           autoInstall,
@@ -313,6 +314,7 @@ func (s *Server) handleServer(writer http.ResponseWriter, request *http.Request)
 			return
 		}
 		go s.reconcileAllProxies(context.Background())
+		go s.reconcileLobbyCatalog(context.Background())
 		writeSuccess(writer, result)
 	case http.MethodDelete:
 		if !s.authorizeServerRequest(writer, request, "server.delete") {
@@ -332,6 +334,7 @@ func (s *Server) handleServer(writer http.ResponseWriter, request *http.Request)
 			s.logger.Error("delete proxy sync target", "node_id", nodeID, "server_id", serverID, "error", cleanupErr)
 		}
 		go s.reconcileAllProxies(context.Background())
+		go s.reconcileLobbyCatalog(context.Background())
 		writeSuccess(writer, map[string]any{})
 	default:
 		writer.Header().Set("Allow", "GET, PUT, DELETE")
@@ -638,6 +641,7 @@ func (s *Server) handleInstance(writer http.ResponseWriter, request *http.Reques
 			writeError(writer, err)
 			return
 		}
+		go s.reconcileAllProxies(context.Background())
 		writeSuccess(writer, result)
 	case "command":
 		if !s.authorizeInstanceRequest(writer, request, "console.command", instanceID) {
@@ -691,22 +695,12 @@ func (s *Server) handleConsoleTicket(writer http.ResponseWriter, request *http.R
 		PublicURL string `json:"public_url"`
 	}
 	nodeID := strings.TrimSpace(request.URL.Query().Get("node_id"))
-	sourceIP, sourceKnown := s.directAccessSourceIP(request)
-	direct := sourceKnown && strings.TrimSpace(s.connections.Status(nodeID).PublicURL) != ""
+	direct := strings.TrimSpace(s.connections.Status(nodeID).PublicURL) != ""
 	input := map[string]any{
 		"scope": "console.read", "instance_id": instanceID, "ttl_seconds": 120,
-	}
-	if direct {
-		input["source_ip"] = sourceIP
-		input["session_id"] = hex.EncodeToString(currentSession(request).TokenHash)
+		"session_id": hex.EncodeToString(currentSession(request).TokenHash),
 	}
 	err := s.callNode(request, "ticket.create", input, &created)
-	if err != nil && direct {
-		delete(input, "source_ip")
-		delete(input, "session_id")
-		direct = false
-		err = s.callNode(request, "ticket.create", input, &created)
-	}
 	if err != nil {
 		s.record(request, "console.subscribe", instanceID, nil, err)
 		writeError(writer, err)

@@ -175,7 +175,7 @@ func (s *Server) capabilities() []string {
 	capabilities := []string{
 		"server.manage", "instance.lifecycle", "console", "deployment",
 		"plugin.telemetry", "plugin.manage", "proxy.backends", "player.transfer", "operators.manage",
-		"metrics", "files",
+		"metrics", "files", "lobby.catalog",
 	}
 	if s.firewall != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -285,6 +285,7 @@ func (s *Server) executeFrom(callerSource, messageType string, raw json.RawMessa
 			InstanceID string                    `json:"instance_id"`
 			Revision   int64                     `json:"revision"`
 			Servers    []supervisor.ProxyBackend `json:"servers"`
+			Lobby      []string                  `json:"lobby"`
 		}
 		if err := json.Unmarshal(raw, &input); err != nil {
 			return nil, invalidJSON(err)
@@ -294,7 +295,14 @@ func (s *Server) executeFrom(callerSource, messageType string, raw json.RawMessa
 		return s.supervisor.SyncProxyBackends(ctx, input.InstanceID, supervisor.ProxyBackendCatalog{
 			Revision: input.Revision,
 			Servers:  input.Servers,
+			Lobby:    input.Lobby,
 		})
+	case "lobby.catalog.replace":
+		var input supervisor.LobbyCatalog
+		if err := json.Unmarshal(raw, &input); err != nil {
+			return nil, invalidJSON(err)
+		}
+		return s.supervisor.ReplaceLobbyCatalog(input)
 	case "proxy.backends.status":
 		var input struct {
 			InstanceID string `json:"instance_id"`
@@ -567,15 +575,13 @@ func (s *Server) createTicket(raw json.RawMessage) (any, error) {
 		Overwrite       bool     `json:"overwrite,omitempty"`
 		Recursive       bool     `json:"recursive,omitempty"`
 		Chunked         bool     `json:"chunked,omitempty"`
-		SourceIP        string   `json:"source_ip,omitempty"`
 		SessionID       string   `json:"session_id,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &input); err != nil {
 		return nil, invalidJSON(err)
 	}
-	if (input.SourceIP != "" || input.SessionID != "") &&
-		input.Scope != "console.read" && !strings.HasPrefix(input.Scope, "file.") {
-		return nil, apperr.New("INVALID_TICKET", "当前票据范围不支持直接访问授权")
+	if input.SessionID != "" && input.Scope != "console.read" && !strings.HasPrefix(input.Scope, "file.") {
+		return nil, apperr.New("INVALID_TICKET", "当前票据范围不支持会话撤销标记")
 	}
 	if input.Scope == "plugin.upload" {
 		if _, err := s.supervisor.Get(input.InstanceID); err != nil {
@@ -593,9 +599,6 @@ func (s *Server) createTicket(raw json.RawMessage) (any, error) {
 			AllowOverwrite: input.Overwrite, TTL: time.Duration(input.TTLSeconds) * time.Second, MaxUses: 1,
 		})
 		if err != nil {
-			return nil, err
-		}
-		if err := s.prepareDirectTicket(created, input.SourceIP, input.SessionID); err != nil {
 			return nil, err
 		}
 		return map[string]any{
@@ -665,7 +668,8 @@ func (s *Server) createTicket(raw json.RawMessage) (any, error) {
 			}
 		}
 		if input.Scope == "file.upload" && input.Chunked {
-			chunks := (input.Size + fileservice.UploadChunkSize - 1) / fileservice.UploadChunkSize
+			chunkSize := s.files.UploadChunkSize()
+			chunks := (input.Size + chunkSize - 1) / chunkSize
 			if chunks < 1 {
 				chunks = 1
 			}
@@ -687,12 +691,9 @@ func (s *Server) createTicket(raw json.RawMessage) (any, error) {
 			ExpectedVersion: input.ExpectedVersion,
 			AllowOverwrite:  input.Overwrite, AllowRecursive: input.Recursive,
 			TTL: time.Duration(input.TTLSeconds) * time.Second, MaxUses: maxUses,
-			ClientIP: input.SourceIP, SessionID: input.SessionID,
+			SessionID: input.SessionID,
 		})
 		if err != nil {
-			return nil, err
-		}
-		if err := s.prepareDirectTicket(created, input.SourceIP, input.SessionID); err != nil {
 			return nil, err
 		}
 		return map[string]any{
@@ -700,7 +701,7 @@ func (s *Server) createTicket(raw json.RawMessage) (any, error) {
 			"scope": created.Scope, "resource_type": created.ResourceType,
 			"resource_id": created.ResourceID, "path": created.Path, "paths": created.Paths,
 			"public_url": s.config.Server.PublicURL, "max_bytes": created.MaxBytes,
-			"max_uses": created.MaxUses, "chunk_size": fileservice.UploadChunkSize,
+			"max_uses": created.MaxUses, "chunk_size": s.files.UploadChunkSize(),
 		}, nil
 	}
 	if input.Scope != "console.read" {
@@ -713,12 +714,9 @@ func (s *Server) createTicket(raw json.RawMessage) (any, error) {
 		input.TTLSeconds = 120
 	}
 	created, err := s.tickets.CreateWithOptions(input.Scope, input.InstanceID, time.Duration(input.TTLSeconds)*time.Second, 1, ticket.TicketOptions{
-		ClientIP: input.SourceIP, SessionID: input.SessionID,
+		SessionID: input.SessionID,
 	})
 	if err != nil {
-		return nil, err
-	}
-	if err := s.prepareDirectTicket(created, input.SourceIP, input.SessionID); err != nil {
 		return nil, err
 	}
 	return map[string]any{
@@ -728,25 +726,7 @@ func (s *Server) createTicket(raw json.RawMessage) (any, error) {
 	}, nil
 }
 
-func (s *Server) prepareDirectTicket(created ticket.Ticket, source, sessionID string) error {
-	if strings.TrimSpace(source) == "" {
-		return nil
-	}
-	if s.firewall == nil {
-		s.tickets.Revoke(created.ID)
-		return apperr.New("FIREWALL_UNSUPPORTED", "当前守护进程未初始化防火墙服务")
-	}
-	ctx, cancel := firewallCommandContext()
-	defer cancel()
-	if err := s.firewall.GrantDirectAccess(ctx, source, strings.TrimSpace(sessionID), created.ID); err != nil {
-		s.tickets.Revoke(created.ID)
-		return err
-	}
-	return nil
-}
-
 func (s *Server) handleConsole(writer http.ResponseWriter, request *http.Request) {
-	clientSource := s.requestSourceIP(request)
 	conn, err := upgrader.Upgrade(writer, request, nil)
 	if err != nil {
 		return
@@ -767,7 +747,7 @@ func (s *Server) handleConsole(writer http.ResponseWriter, request *http.Request
 		})
 		return
 	}
-	if _, err := s.tickets.ConsumeFrom(auth.Ticket, "console.read", auth.InstanceID, clientSource); err != nil {
+	if _, err := s.tickets.Consume(auth.Ticket, "console.read", auth.InstanceID); err != nil {
 		_ = conn.WriteJSON(map[string]any{
 			"type": "auth.result", "success": false, "error": apperr.From(err),
 		})

@@ -111,7 +111,7 @@ const canViewTasks = computed(() => hasPermission("task.view"));
 const canCancelTasks = computed(() => hasPermission("task.cancel"));
 const canReadDeployment = computed(() => canViewTasks.value || canDeploy.value);
 const runningCount = computed(() => instances.value.filter((item) => item.state === "running").length);
-const allStopped = computed(() => instances.value.every((item) => item.state === "stopped" && !item.deployment_locked));
+const allInactive = computed(() => instances.value.every((item) => ["stopped", "failed"].includes(item.state) && !item.deployment_locked));
 const groupBusy = computed(() => instances.value.some((item) => (
   item.state === "starting" || item.state === "stopping" || item.state === "deploying"
 )));
@@ -620,7 +620,7 @@ function canRun(instance, action) {
     !hasInstancePermission(instance, "instance." + action) || actionLoading[instance.instance_id]
   ) return false;
   if (action === "start") return instance.state === "stopped" || instance.state === "failed";
-  if (action === "stop") return instance.state === "running";
+  if (action === "stop") return instance.state === "running" || instance.state === "failed";
   if (action === "restart") return instance.state === "running";
   if (action === "kill") return instance.state === "running" || instance.state === "stopping";
   return false;
@@ -696,7 +696,7 @@ async function saveServer({ config }) {
 }
 
 async function removeServer() {
-  if (!allStopped.value) {
+  if (!allInactive.value) {
     ElMessage.warning("请先关闭该服务器组的全部子服");
     return;
   }
@@ -1058,7 +1058,7 @@ onBeforeRouteLeave(async () => {
           @click="openDeployment('image_sync_back')"
         ><ArrowRightLeft :size="16" />{{ deploymentActive && deploymentTask?.kind === 'image_sync_back' ? '查看回同步' : '同步回镜像源' }}</el-button>
         <el-button v-if="canConfigure" :disabled="groupBusy || deploymentGroupLocked" @click="editorOpen = true"><Edit3 :size="16" />编辑配置</el-button>
-        <el-button v-if="canDelete" type="danger" plain :disabled="!allStopped" @click="removeServer">
+        <el-button v-if="canDelete" type="danger" plain :disabled="!allInactive" @click="removeServer">
           <Trash2 :size="16" />删除
         </el-button>
       </div>
@@ -1334,6 +1334,10 @@ onBeforeRouteLeave(async () => {
             <el-descriptions-item label="服务器组 ID"><code>{{ server.server_id }}</code></el-descriptions-item>
             <el-descriptions-item label="类型">{{ isProxyServer ? "代理服" : (server.type === "mirror" ? "镜像服" : "普通服务器") }}</el-descriptions-item>
             <el-descriptions-item label="平台">{{ server.platform || "paper" }}</el-descriptions-item>
+            <el-descriptions-item label="主城">
+              <el-tag v-if="server.is_lobby" size="small" type="warning" effect="plain">是</el-tag>
+              <span v-else>否</span>
+            </el-descriptions-item>
             <el-descriptions-item :label="server.type === 'mirror' ? '根目录' : '工作目录'"><code>{{ server.type === "mirror" ? server.root_path : server.workspace }}</code></el-descriptions-item>
             <el-descriptions-item label="端口"><code>{{ server.type === "mirror" ? server.ports.join(", ") : server.port }}</code></el-descriptions-item>
             <el-descriptions-item label="启动命令"><code>{{ server.process.start_command }}</code></el-descriptions-item>

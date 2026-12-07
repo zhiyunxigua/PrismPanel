@@ -111,6 +111,27 @@ func TestUploadChunkCreatesMissingParentDirectories(t *testing.T) {
 	}
 }
 
+func TestUploadChunkUsesConfiguredChunkSize(t *testing.T) {
+	service, target, _ := newTestService(t)
+	service.uploadChunkSize = 4
+	payload := []byte("chunked")
+	if _, _, err := service.UploadChunk(target, "configured.bin", bytes.NewReader(payload[:4]), int64(len(payload)), version(payload), false, "", "configured-session", 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := service.UploadChunk(target, "configured.bin", bytes.NewReader(payload[4:]), int64(len(payload)), version(payload), false, "", "configured-session", 4, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUploadChunkRejectsConfiguredChunkLimit(t *testing.T) {
+	service, target, _ := newTestService(t)
+	service.uploadChunkSize = 4
+	_, _, err := service.UploadChunk(target, "too-large.bin", bytes.NewReader([]byte("12345")), 5, version([]byte("12345")), false, "", "too-large-session", 0, true)
+	if apperr.From(err).Code != "FILE_SIZE_MISMATCH" {
+		t.Fatalf("expected FILE_SIZE_MISMATCH, got %v", err)
+	}
+}
+
 func TestUploadChunkRejectsRemoteVersionConflict(t *testing.T) {
 	service, target, root := newTestService(t)
 	remotePath := filepath.Join(root, "config.bin")

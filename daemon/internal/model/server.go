@@ -18,6 +18,7 @@ type ServerConfig struct {
 	Platform       string         `json:"platform"`
 	ServerID       string         `json:"server_id"`
 	Name           string         `json:"name"`
+	IsLobby        bool           `json:"is_lobby,omitempty"`
 	Workspace      string         `json:"workspace,omitempty"`
 	Port           int            `json:"port,omitempty"`
 	RootPath       string         `json:"root_path,omitempty"`
@@ -53,6 +54,7 @@ type InstanceConfig struct {
 	ServerType string
 	Platform   string
 	Name       string
+	IsLobby    bool
 	Workspace  string
 	Port       int
 	Process    ProcessConfig
@@ -90,6 +92,9 @@ func (s ServerConfig) Validate() error {
 	}
 	if s.Type == "mirror" && IsProxyPlatform(s.Platform) {
 		return errors.New("mirror servers only support paper or spigot")
+	}
+	if s.IsLobby && IsProxyPlatform(s.Platform) {
+		return errors.New("proxy servers cannot be marked as lobby")
 	}
 	if strings.TrimSpace(s.Process.StartCommand) == "" {
 		return errors.New("process.start_command cannot be empty")
@@ -158,7 +163,7 @@ func (s ServerConfig) Instances() []InstanceConfig {
 	if s.Type == "standalone" {
 		return []InstanceConfig{{
 			InstanceID: s.ServerID, ServerID: s.ServerID, ServerType: s.Type, Platform: s.Platform,
-			Name: s.Name, Workspace: filepath.Clean(s.Workspace), Port: s.Port,
+			Name: s.Name, IsLobby: s.IsLobby, Workspace: filepath.Clean(s.Workspace), Port: s.Port,
 			Process: s.Process, Console: s.Console,
 		}}
 	}
@@ -167,7 +172,7 @@ func (s ServerConfig) Instances() []InstanceConfig {
 		instanceID := fmt.Sprintf("%s_%d", s.ServerID, slot)
 		instances = append(instances, InstanceConfig{
 			InstanceID: instanceID, ServerID: s.ServerID, Slot: slot, ServerType: s.Type, Platform: s.Platform,
-			Name:      fmt.Sprintf("%s #%d", s.Name, slot),
+			Name: fmt.Sprintf("%s #%d", s.Name, slot), IsLobby: s.IsLobby,
 			Workspace: filepath.Join(s.RootPath, instanceID), Port: s.Ports[slot-1],
 			Process: s.Process, Console: s.Console,
 		})

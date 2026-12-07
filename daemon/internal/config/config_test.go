@@ -12,6 +12,12 @@ func TestDefaultCopyConcurrency(t *testing.T) {
 	}
 }
 
+func TestDefaultUploadChunkSize(t *testing.T) {
+	if got := Default().Files.UploadChunkSizeKiB; got != 2048 {
+		t.Fatalf("default files.upload_chunk_size_kib = %d, want 2048", got)
+	}
+}
+
 func TestLoadKeepsCopyConcurrencyDefault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "daemon.yaml")
 	contents := `server:
@@ -37,12 +43,39 @@ process:
 	}
 }
 
+func TestLoadUploadChunkSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	contents := `files:
+    upload_chunk_size_kib: 512
+`
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := LoadOrCreate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Files.UploadChunkSizeKiB != 512 {
+		t.Fatalf("loaded files.upload_chunk_size_kib = %d, want 512", cfg.Files.UploadChunkSizeKiB)
+	}
+}
+
 func TestCopyConcurrencyValidation(t *testing.T) {
 	for _, value := range []int{0, 65} {
 		cfg := Default()
 		cfg.Files.CopyConcurrency = value
 		if err := cfg.Validate(); err == nil {
 			t.Fatalf("expected files.copy_concurrency %d to be rejected", value)
+		}
+	}
+}
+
+func TestUploadChunkSizeValidation(t *testing.T) {
+	for _, value := range []int64{63, 16*1024 + 1} {
+		cfg := Default()
+		cfg.Files.UploadChunkSizeKiB = value
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected files.upload_chunk_size_kib %d to be rejected", value)
 		}
 	}
 }

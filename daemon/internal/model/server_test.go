@@ -57,3 +57,40 @@ func TestUnsupportedConsoleEncodingIsRejected(t *testing.T) {
 		t.Fatal("expected unsupported console encoding to be rejected")
 	}
 }
+
+func TestLobbyFlagCannotBeSetOnProxy(t *testing.T) {
+	cfg := ServerConfig{
+		SchemaVersion: SchemaVersion, Type: "standalone", Platform: "velocity", ServerID: "proxy",
+		Name: "Proxy", IsLobby: true, Workspace: t.TempDir(), Port: 25577,
+		Process: ProcessConfig{StartCommand: "java -jar velocity.jar", StopCommand: "end", StopTimeoutSeconds: 30},
+		Console: ConsoleConfig{Encoding: "utf-8"},
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected proxy server marked as lobby to be rejected")
+	}
+}
+
+func TestLobbyFlagIsInheritedByInstances(t *testing.T) {
+	standalone := ServerConfig{
+		SchemaVersion: SchemaVersion, Type: "standalone", Platform: "paper", ServerID: "lobby",
+		Name: "Lobby", IsLobby: true, Workspace: t.TempDir(), Port: 25565,
+		Process: ProcessConfig{StartCommand: "java -jar server.jar", StopCommand: "stop", StopTimeoutSeconds: 30},
+		Console: ConsoleConfig{Encoding: "utf-8"},
+	}
+	instances := standalone.Instances()
+	if len(instances) != 1 || !instances[0].IsLobby {
+		t.Fatalf("standalone lobby flag was not inherited: %#v", instances)
+	}
+	mirror := ServerConfig{
+		SchemaVersion: SchemaVersion, Type: "mirror", Platform: "paper", ServerID: "lobby",
+		Name: "Lobby", IsLobby: true, RootPath: t.TempDir(), ImageDirectory: "image", InstanceCount: 2,
+		Ports:   []int{25571, 25572},
+		Process: ProcessConfig{StartCommand: "java -jar server.jar", StopCommand: "stop", StopTimeoutSeconds: 30},
+		Console: ConsoleConfig{Encoding: "utf-8"},
+	}
+	for _, instance := range mirror.Instances() {
+		if !instance.IsLobby {
+			t.Fatalf("mirror lobby flag was not inherited: %#v", instance)
+		}
+	}
+}

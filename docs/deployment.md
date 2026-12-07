@@ -18,27 +18,24 @@
 
 ## 1. 构建产物
 
-在仓库根目录执行：
+在仓库根目录改 `build.bat` 顶部的 `APP_VERSION`，然后执行：
 
 ```bat
 build.bat
 ```
 
-或指定版本发布：
-
-```bat
-build-release.bat 0.0.1
-```
-
 每个目标平台会生成：
 
 ```text
-dist/<os>-<arch>/
+build/<os>-<arch>/
   panel/prism-panel[.exe]
   daemon/prism-daemon[.exe]
   sessiond/prism-sessiond[.exe]
   sessiond/prism-session[.exe]
   frontend/
+  winapp/PrismPanel.exe        （只有 windows-amd64 有）
+build/plugin/                  Prism-Spigot/Bungee/Velocity.jar
+build/PrismPanel-winapp-<version>.zip
 ```
 
 prism-session 只是前台客户端，用来 SSH/本机手动查看和进入会话，不是守护进程的附属进程。

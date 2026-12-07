@@ -82,6 +82,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if err := manager.ConfigureLobbyCatalog(filepath.Join(dataDir, "lobby.json")); err != nil {
+		slog.Error("load lobby catalog", "error", err)
+	}
 	operatorStore := store.NewOperatorStore(dataDir)
 	operatorState, err := operatorStore.Load()
 	if err != nil {
@@ -97,9 +100,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	fileManager := fileservice.NewService(
+	fileManager := fileservice.NewServiceWithChunkSize(
 		serverService, manager, deploymentManager, cfg.Files.MaxEditFileSize,
-		cfg.Files.MaxUploadFileSize, cfg.Files.MaxExtractedSize, cfg.Files.MaxArchiveDownloadSize, cfg.Files.MaxConcurrentTransfers,
+		cfg.Files.MaxUploadFileSize, cfg.Files.MaxExtractedSize, cfg.Files.MaxArchiveDownloadSize, cfg.Files.UploadChunkSizeKiB*1024,
+		cfg.Files.MaxConcurrentTransfers,
 	)
 	firewallManager, err := firewallservice.New(dataDir, cfg.Server.Port, slog.Default())
 	if err != nil {

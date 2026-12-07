@@ -23,6 +23,7 @@ type ProxyBackend struct {
 type ProxyBackendCatalog struct {
 	Revision int64          `json:"revision"`
 	Servers  []ProxyBackend `json:"servers"`
+	Lobby    []string       `json:"lobby,omitempty"`
 }
 
 type ProxyBackendResult struct {
@@ -189,6 +190,9 @@ func validateBackendCatalog(catalog ProxyBackendCatalog) error {
 	if len(catalog.Servers) > 10000 {
 		return apperr.New("INVALID_REQUEST", "proxy backend catalog is too large")
 	}
+	if len(catalog.Lobby) > 1024 {
+		return apperr.New("INVALID_REQUEST", "proxy lobby catalog is too large")
+	}
 	seen := make(map[string]struct{}, len(catalog.Servers))
 	for _, server := range catalog.Servers {
 		if !backendIDPattern.MatchString(server.ID) {
@@ -207,23 +211,44 @@ func validateBackendCatalog(catalog ProxyBackendCatalog) error {
 			return apperr.New("INVALID_REQUEST", fmt.Sprintf("invalid proxy backend address: %s", server.Address))
 		}
 	}
+	lobbySeen := make(map[string]struct{}, len(catalog.Lobby))
+	for _, instanceID := range catalog.Lobby {
+		if !backendIDPattern.MatchString(instanceID) {
+			return apperr.New("INVALID_REQUEST", "proxy lobby id is invalid")
+		}
+		if _, exists := seen[instanceID]; !exists {
+			return apperr.New("INVALID_REQUEST", "proxy lobby is not a registered backend")
+		}
+		if _, exists := lobbySeen[instanceID]; exists {
+			return apperr.New("INVALID_REQUEST", "proxy lobby id is duplicated")
+		}
+		lobbySeen[instanceID] = struct{}{}
+	}
 	return nil
 }
 
 func cloneBackendCatalog(value ProxyBackendCatalog) ProxyBackendCatalog {
 	servers := append([]ProxyBackend(nil), value.Servers...)
 	sort.Slice(servers, func(i, j int) bool { return servers[i].ID < servers[j].ID })
-	return ProxyBackendCatalog{Revision: value.Revision, Servers: servers}
+	lobby := append([]string(nil), value.Lobby...)
+	sort.Strings(lobby)
+	return ProxyBackendCatalog{Revision: value.Revision, Servers: servers, Lobby: lobby}
 }
 
 func sameBackendCatalog(left, right ProxyBackendCatalog) bool {
 	left = cloneBackendCatalog(left)
 	right = cloneBackendCatalog(right)
-	if left.Revision != right.Revision || len(left.Servers) != len(right.Servers) {
+	if left.Revision != right.Revision || len(left.Servers) != len(right.Servers) ||
+		len(left.Lobby) != len(right.Lobby) {
 		return false
 	}
 	for index := range left.Servers {
 		if left.Servers[index] != right.Servers[index] {
+			return false
+		}
+	}
+	for index := range left.Lobby {
+		if left.Lobby[index] != right.Lobby[index] {
 			return false
 		}
 	}

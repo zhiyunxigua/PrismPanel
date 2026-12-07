@@ -150,6 +150,7 @@ func (s *Server) handleNode(writer http.ResponseWriter, request *http.Request) {
 			s.logger.Error("delete node selection rules", "node_id", path, "error", cleanupErr)
 		}
 		go s.reconcileAllProxies(context.Background())
+		go s.reconcileLobbyCatalog(context.Background())
 		writeSuccess(writer, map[string]any{})
 	default:
 		methodNotAllowed(writer, "GET, PUT, DELETE")
