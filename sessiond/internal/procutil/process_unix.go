@@ -13,6 +13,14 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+// Terminate requests a graceful shutdown when the original stdin pipe was lost.
+func Terminate(pid int) error {
+	if pid <= 0 {
+		return syscall.EINVAL
+	}
+	return syscall.Kill(pid, syscall.SIGTERM)
+}
+
 func killProcessTreeByPID(pid int) error {
 	if pid <= 0 {
 		return nil
