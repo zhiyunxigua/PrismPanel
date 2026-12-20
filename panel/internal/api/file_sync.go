@@ -92,6 +92,36 @@ type syncListEntry struct {
 	Type string `json:"type"`
 }
 
+// Retain recent results for retries without keeping every directory listing
+// for the entire lifetime of the panel. Active jobs are never evicted.
+func (s *Server) pruneFileSyncs(now time.Time) {
+	const limit = 100
+	type finished struct {
+		id string
+		at time.Time
+	}
+	s.fileSyncMu.Lock()
+	defer s.fileSyncMu.Unlock()
+	var completed []finished
+	for id, task := range s.fileSync {
+		task.mu.RLock()
+		if at := task.snap.FinishedAt; at != nil {
+			if now.Sub(*at) >= 24*time.Hour {
+				delete(s.fileSync, id)
+			} else {
+				completed = append(completed, finished{id, *at})
+			}
+		}
+		task.mu.RUnlock()
+	}
+	if len(completed) > limit {
+		sort.Slice(completed, func(i, j int) bool { return completed[i].at.After(completed[j].at) })
+		for _, old := range completed[limit:] {
+			delete(s.fileSync, old.id)
+		}
+	}
+}
+
 func (s *Server) handleFileSyncs(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPost {
 		methodNotAllowed(writer, "POST")
@@ -171,7 +201,14 @@ func (s *Server) handleFileSync(writer http.ResponseWriter, request *http.Reques
 				return
 			}
 		}
+		s.fileSyncMu.RLock()
+		if s.fileSync[parts[0]] != task {
+			s.fileSyncMu.RUnlock()
+			writeError(writer, apiError("NOT_FOUND", "同步任务已过期"))
+			return
+		}
 		task.retry(s)
+		s.fileSyncMu.RUnlock()
 		writeSuccess(writer, task.snapshot())
 		return
 	}
@@ -279,7 +316,7 @@ func (task *fileSyncTask) cancelTask() {
 
 func (task *fileSyncTask) retry(server *Server) {
 	task.mu.Lock()
-	if task.snap.Status == "running" || task.snap.Status == "queued" {
+	if task.snap.Status != "failed" && task.snap.Status != "completed_with_errors" && task.snap.Status != "cancelled" {
 		task.mu.Unlock()
 		return
 	}
@@ -289,7 +326,9 @@ func (task *fileSyncTask) retry(server *Server) {
 			failed[item.ID] = struct{}{}
 		}
 	}
-	if len(failed) == 0 {
+	if task.snap.Status == "failed" && len(task.snap.Items) == 0 {
+		failed = nil // Initial listing failed. Rebuild the entire manifest.
+	} else if len(failed) == 0 {
 		task.mu.Unlock()
 		return
 	}
@@ -297,6 +336,8 @@ func (task *fileSyncTask) retry(server *Server) {
 	task.cancel = cancel
 	task.snap.Status = "queued"
 	task.snap.Error = ""
+	task.snap.FinishedAt = nil
+	task.snap.Failed = 0
 	for index := range task.snap.Items {
 		if _, exists := failed[task.snap.Items[index].ID]; exists {
 			task.snap.Items[index].Status = "queued"
@@ -304,6 +345,10 @@ func (task *fileSyncTask) retry(server *Server) {
 			task.snap.Items[index].ErrorMessage = ""
 			task.snap.Items[index].ErrorDetails = nil
 			task.snap.Items[index].Stage = ""
+			task.snap.Items[index].StartedAt = nil
+			task.snap.Items[index].FinishedAt = nil
+			task.snap.Items[index].Retryable = false
+			task.snap.Items[index].RetryAfterStop = false
 		}
 	}
 	task.mu.Unlock()
@@ -313,17 +358,32 @@ func (task *fileSyncTask) retry(server *Server) {
 func (s *Server) runFileSync(task *fileSyncTask, ctx context.Context, only map[string]struct{}) {
 	now := time.Now().UTC()
 	task.mu.Lock()
+	if ctx.Err() != nil {
+		task.snap.Status = "cancelled"
+		task.snap.FinishedAt = &now
+		task.mu.Unlock()
+		return
+	}
 	task.snap.Status = "running"
 	task.snap.StartedAt = &now
 	task.mu.Unlock()
 	entries, err := s.expandSyncPaths(ctx, task.request.Source, task.request.Paths)
 	if err != nil {
 		task.mu.Lock()
+		if ctx.Err() != nil {
+			task.snap.Status = "cancelled"
+			task.snap.FinishedAt = timePtr(time.Now().UTC())
+			task.mu.Unlock()
+			return
+		}
 		task.snap.Status = "failed"
 		task.snap.Error = err.Error()
 		task.snap.FinishedAt = timePtr(time.Now().UTC())
 		for index := range task.snap.Items {
 			if task.snap.Items[index].Status == "queued" {
+				task.snap.Items[index].Status = "failed"
+				task.snap.Items[index].FinishedAt = task.snap.FinishedAt
+				task.snap.Failed++
 				task.applyErrorLocked(&task.snap.Items[index], "listing", err)
 			}
 		}
@@ -371,7 +431,13 @@ func (s *Server) runFileSync(task *fileSyncTask, ctx context.Context, only map[s
 		task.snap.Status = "cancelled"
 	} else {
 		task.snap.Completed, task.snap.Failed = 0, 0
-		for _, item := range task.snap.Items {
+		for i := range task.snap.Items {
+			item := &task.snap.Items[i]
+			if item.Status == "queued" {
+				item.Status = "failed"
+				item.FinishedAt = timePtr(time.Now().UTC())
+				task.applyErrorLocked(item, "listing", errors.New("重试时未找到原始文件或目录"))
+			}
 			if item.Status == "completed" {
 				task.snap.Completed++
 			}

@@ -98,7 +98,8 @@ func NewServer(
 		// proxy backends periodically; stopped lobbies must leave the join list.
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
+		for now := range ticker.C {
+			server.pruneFileSyncs(now)
 			server.reconcileAllProxies(context.Background())
 		}
 	}()
