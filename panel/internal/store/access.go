@@ -65,6 +65,7 @@ var permissionDefinitions = []PermissionDefinition{
 	{Code: "user.delete", Name: "删除用户", Category: "用户"},
 	{Code: "user.password.reset", Name: "重置用户密码", Category: "用户"},
 	{Code: "user.sessions.revoke", Name: "强制用户下线", Category: "用户"},
+	{Code: "user.login.unfreeze", Name: "解除登录冻结", Category: "用户"},
 	{Code: "permission.manage", Name: "管理用户组和个人权限", Category: "系统"},
 	{Code: "system.settings", Name: "修改系统设置", Category: "系统"},
 }

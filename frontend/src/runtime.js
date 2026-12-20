@@ -61,6 +61,9 @@ export function runtimeHeaders(input) {
   if (runtime.proxySession) {
     headers.set("X-Prism-Client-Session", runtime.proxySession);
   }
+  if (!headers.has("X-Prism-Client")) {
+    headers.set("X-Prism-Client", isWinApp() ? "winapp" : "web");
+  }
   return headers;
 }
 

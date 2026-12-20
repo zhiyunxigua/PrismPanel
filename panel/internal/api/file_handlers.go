@@ -166,7 +166,7 @@ func (s *Server) handleFileAuthorize(writer http.ResponseWriter, request *http.R
 		} else if input.Scope == "file.extract" {
 			expiresAt = time.Now().UTC().Add(time.Hour)
 		}
-		operation, err = s.store.CreateFileOperation(request.Context(), newFileOperation(request, input, expiresAt))
+		operation, err = s.store.CreateFileOperation(request.Context(), newFileOperation(request, input, expiresAt, s.sourceIP(request)))
 	}
 
 	var issued struct {
@@ -489,16 +489,21 @@ func validateFileAuthorization(nodeID, resourceType, resourceID, path string, pa
 	return nil
 }
 
-func newFileOperation(request *http.Request, input fileAuthorizeInput, expiresAt time.Time) store.FileOperation {
+func newFileOperation(request *http.Request, input fileAuthorizeInput, expiresAt time.Time, sourceIP string) store.FileOperation {
 	session := currentSession(request)
 	sessionID := ""
 	if len(session.TokenHash) > 0 {
 		sessionID = hex.EncodeToString(session.TokenHash)
 	}
+	authMethod := session.AuthMethod
+	if authMethod == "" {
+		authMethod = "password"
+	}
 	return store.FileOperation{
 		RequestID: requestID(request), ExpiresAt: expiresAt, ActorUserID: session.User.ID,
 		SessionID: sessionID, ActorUsername: session.User.Username,
-		ActorDisplayName: session.User.DisplayName, SourceIP: clientIP(request),
+		ActorDisplayName: session.User.DisplayName, AuthMethod: authMethod,
+		CredentialID: session.CredentialID, SourceIP: sourceIP,
 		UserAgent: request.UserAgent(), Action: input.Scope, NodeID: input.NodeID,
 		ResourceType: input.ResourceType, ResourceID: input.ResourceID,
 		Detail: map[string]any{"path": input.Path, "paths": input.Paths, "size": input.Size},

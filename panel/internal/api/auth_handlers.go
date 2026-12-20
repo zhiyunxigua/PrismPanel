@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"PrismPanel/internal/auth"
 	"PrismPanel/internal/store"
 )
 
@@ -46,15 +47,10 @@ func (s *Server) handleLogin(writer http.ResponseWriter, request *http.Request) 
 		return
 	}
 	user, token, initialized, err := s.auth.LoginOrInitialize(
-		request.Context(), input.Username, input.Password, clientIP(request), request.UserAgent(),
+		request.Context(), input.Username, input.Password, s.sourceIP(request), request.UserAgent(),
 	)
 	if err != nil {
-		s.writeAudit(store.AuditLog{
-			RequestID: requestID(request), ActorUsername: "anonymous", ActorDisplayName: "匿名用户",
-			SourceIP: clientIP(request), UserAgent: request.UserAgent(), Action: "auth.login",
-			ResourceType: "session", ResourceName: strings.ToLower(strings.TrimSpace(input.Username)),
-			RiskLevel: "normal", Success: false, ErrorCode: errorCode(publicError(err)),
-		})
+		s.writeLoginFailureAudit(request, input.Username, err)
 		writeRequestError(writer, publicError(err))
 		return
 	}
@@ -62,18 +58,56 @@ func (s *Server) handleLogin(writer http.ResponseWriter, request *http.Request) 
 	if initialized {
 		s.writeAudit(store.AuditLog{
 			RequestID: requestID(request), ActorUserID: user.ID, ActorUsername: user.Username,
-			ActorDisplayName: user.DisplayName, SourceIP: clientIP(request), UserAgent: request.UserAgent(),
+			ActorDisplayName: user.DisplayName, AuthMethod: "password",
+			Client:   clientKind(request, "password"),
+			SourceIP: s.sourceIP(request), UserAgent: request.UserAgent(),
 			Action: "system.initialize", ResourceType: "user", ResourceID: user.ID,
 			ResourceName: user.Username, RiskLevel: "critical", Success: true,
 		})
 	}
 	s.writeAudit(store.AuditLog{
 		RequestID: requestID(request), ActorUserID: user.ID, ActorUsername: user.Username,
-		ActorDisplayName: user.DisplayName, SourceIP: clientIP(request), UserAgent: request.UserAgent(),
+		ActorDisplayName: user.DisplayName, AuthMethod: "password",
+		Client:   clientKind(request, "password"),
+		SourceIP: s.sourceIP(request), UserAgent: request.UserAgent(),
 		Action: "auth.login", ResourceType: "session", ResourceID: user.ID,
 		ResourceName: user.Username, RiskLevel: "normal", Success: true,
 	})
 	writeSuccess(writer, map[string]any{"user": user, "initialized": initialized})
+}
+
+// writeLoginFailureAudit records failed, throttled and frozen login attempts.
+// The distinction matters: a plain wrong password is noise, while entering a
+// cooldown or freezing an account has to show up on the overview as an alert.
+func (s *Server) writeLoginFailureAudit(request *http.Request, username string, err error) {
+	entry := store.AuditLog{
+		RequestID: requestID(request), ActorUsername: "anonymous", ActorDisplayName: "匿名用户",
+		AuthMethod: "anonymous", Client: clientKind(request, "anonymous"),
+		SourceIP: s.sourceIP(request), UserAgent: request.UserAgent(),
+		ResourceType: "session", ResourceName: strings.ToLower(strings.TrimSpace(username)),
+		Success: false,
+	}
+	var blocked *auth.LoginBlockedError
+	if errors.As(err, &blocked) {
+		entry.Detail = map[string]any{"stage": blocked.Stage, "source": blocked.Source}
+		switch {
+		case blocked.Source == "ip":
+			entry.Action, entry.RiskLevel = "auth.login.throttled", "high"
+		case blocked.JustTriggered && blocked.Stage >= store.LoginStageFrozen:
+			entry.Action, entry.RiskLevel = "auth.login.frozen", "critical"
+		case blocked.JustTriggered:
+			entry.Action, entry.RiskLevel = "auth.login.cooldown", "high"
+		default:
+			entry.Action, entry.RiskLevel = "auth.login.blocked", "high"
+		}
+		if blocked.Permanent {
+			entry.RiskLevel = "critical"
+		}
+	} else {
+		entry.Action, entry.RiskLevel = "auth.login", "normal"
+		entry.ErrorCode = errorCode(publicError(err))
+	}
+	s.writeAudit(entry)
 }
 
 func (s *Server) handleSession(writer http.ResponseWriter, request *http.Request) {
@@ -188,6 +222,18 @@ func clientIP(request *http.Request) string {
 		return host
 	}
 	return request.RemoteAddr
+}
+
+// sourceIP returns the effective client address used both for auditing and for
+// login throttling. X-Forwarded-For is honoured only when the direct peer is a
+// configured trusted proxy; otherwise the raw peer address wins. Both callers
+// must agree on this value, otherwise a reverse proxy collapses every client
+// into a single throttle bucket and all users get locked out together.
+func (s *Server) sourceIP(request *http.Request) string {
+	if address, ok := s.directAccessSourceIP(request); ok {
+		return address
+	}
+	return clientIP(request)
 }
 
 func (s *Server) directAccessSourceIP(request *http.Request) (string, bool) {

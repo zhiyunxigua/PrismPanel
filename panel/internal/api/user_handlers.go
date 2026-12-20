@@ -1,10 +1,13 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"PrismPanel/internal/auth"
 	"PrismPanel/internal/store"
@@ -59,6 +62,7 @@ func (s *Server) listUsers(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 	}
+	s.attachLoginGuards(request.Context(), result.Items)
 	s.attachUserBindings(request, result.Items)
 	writeSuccess(writer, result)
 }
@@ -84,7 +88,7 @@ func (s *Server) createUser(writer http.ResponseWriter, request *http.Request) {
 		)
 	}
 	err = publicError(err)
-	s.record(request, "user.create", created.ID, map[string]any{
+	s.recordResource(request, "user.create", created.ID, input.Username, map[string]any{
 		"username": input.Username, "display_name": input.DisplayName, "group_code": input.GroupCode,
 	}, err)
 	if err != nil {
@@ -135,6 +139,11 @@ func (s *Server) handleUser(writer http.ResponseWriter, request *http.Request) {
 		}
 		if err == nil {
 			s.attachUserBinding(request, &user)
+		}
+		if err == nil {
+			users := []store.User{user}
+			s.attachLoginGuards(request.Context(), users)
+			user = users[0]
 		}
 		if err != nil {
 			writeRequestError(writer, publicError(err))
@@ -307,6 +316,7 @@ func (s *Server) handleUserAction(
 	permission := map[string]string{
 		"reset-password":  "user.password.reset",
 		"revoke-sessions": "user.sessions.revoke",
+		"unfreeze":        "user.login.unfreeze",
 	}[action]
 	if permission == "" {
 		http.NotFound(writer, request)
@@ -347,7 +357,79 @@ func (s *Server) handleUserAction(
 			return
 		}
 		writeSuccess(writer, map[string]any{})
+	case "unfreeze":
+		s.unfreezeUser(writer, request, userID)
 	}
+}
+
+func (s *Server) unfreezeUser(writer http.ResponseWriter, request *http.Request, userID string) {
+	var input struct {
+		RevokeSessions bool `json:"revoke_sessions"`
+	}
+	if body, err := readBody(request); err == nil && len(body) > 0 {
+		_ = json.Unmarshal(body, &input)
+	}
+	target, err := s.store.GetUser(request.Context(), userID)
+	var changed bool
+	if err == nil {
+		changed, err = s.auth.UnfreezeLogin(
+			request.Context(), target.Username, currentSession(request).User.Username,
+		)
+	}
+	if err == nil && input.RevokeSessions {
+		err = s.store.RevokeUserSessions(request.Context(), userID)
+	}
+	err = publicError(err)
+	s.recordResource(request, "user.login.unfreeze", userID, target.Username, map[string]any{
+		"changed": changed, "revoke_sessions": input.RevokeSessions,
+	}, err)
+	if err != nil {
+		writeRequestError(writer, err)
+		return
+	}
+	writeSuccess(writer, map[string]any{"unfrozen": changed})
+}
+
+// attachLoginGuards decorates a user batch with its login throttle state.
+func (s *Server) attachLoginGuards(ctx context.Context, users []store.User) {
+	if len(users) == 0 {
+		return
+	}
+	usernames := make([]string, 0, len(users))
+	for _, user := range users {
+		usernames = append(usernames, user.Username)
+	}
+	guards, err := s.store.LoginGuardsForUsernames(ctx, usernames)
+	if err != nil {
+		s.logger.Error("read login guards", "error", err)
+		return
+	}
+	for index := range users {
+		if guard, exists := guards[users[index].Username]; exists {
+			users[index].LoginGuard = loginGuardState(guard)
+		}
+	}
+}
+
+func loginGuardState(guard store.LoginGuard) *store.LoginGuardState {
+	now := time.Now().UTC()
+	state := &store.LoginGuardState{
+		Stage: guard.Stage, FailedAttempts: guard.FailedAttempts,
+		CooldownUntil: guard.CooldownUntil, FrozenUntil: guard.FrozenUntil,
+		FrozenAt: guard.FrozenAt, FrozenReason: guard.FrozenReason,
+		UnfrozenAt: guard.UnfrozenAt, UnfrozenBy: guard.UnfrozenBy,
+		Permanent: guard.Locked(),
+	}
+	switch {
+	case guard.Stage == store.LoginStageLocked:
+		state.Frozen = true
+	case guard.Stage == store.LoginStageFrozen && guard.FrozenUntil != nil && now.Before(*guard.FrozenUntil):
+		state.Frozen = true
+		state.RetryAfterSeconds = int(math.Ceil(guard.FrozenUntil.Sub(now).Seconds()))
+	case guard.Stage == store.LoginStageCooldown && guard.CooldownUntil != nil && now.Before(*guard.CooldownUntil):
+		state.RetryAfterSeconds = int(math.Ceil(guard.CooldownUntil.Sub(now).Seconds()))
+	}
+	return state
 }
 
 func (s *Server) handleUserPermissions(writer http.ResponseWriter, request *http.Request, userID string) {

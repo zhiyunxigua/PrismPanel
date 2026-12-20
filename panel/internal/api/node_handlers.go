@@ -211,12 +211,14 @@ func (s *Server) handleDashboard(writer http.ResponseWriter, request *http.Reque
 			}
 		}
 	}
+	alertCount, alerts := s.overviewAlerts(request)
 	writeSuccess(writer, map[string]any{
 		"summary": map[string]int{
 			"online_players": maxInt(proxyPlayers, serverPlayers), "online_nodes": online,
-			"running_instances": runningInstances, "active_alerts": 0,
+			"running_instances": runningInstances, "active_alerts": alertCount,
 		},
-		"nodes": s.decorateNodes(items),
+		"alerts": alerts,
+		"nodes":  s.decorateNodes(items),
 	})
 }
 

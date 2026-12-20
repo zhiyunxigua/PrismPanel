@@ -1,4 +1,4 @@
-﻿<script setup>
+<script setup>
 import { computed, onMounted, reactive, ref } from "vue";
 import {
   KeyRound,
@@ -50,6 +50,7 @@ const bindingForm = reactive({ playerUUID: "", playerName: "", looking: false, s
 const isSuperAdmin = computed(() => sessionState.user?.group_code === "super_admin");
 const isAdmin = computed(() => sessionState.user?.group_code === "admin");
 const canCreate = computed(() => hasPermission("user.create"));
+const canUnfreeze = computed(() => hasPermission("user.login.unfreeze"));
 const groupTypes = { super_admin: "danger", admin: "warning", operator: "primary", observer: "info" };
 const assignableGroups = computed(() => {
   if (isSuperAdmin.value) return groups.value;
@@ -189,6 +190,41 @@ async function resetPassword(user) {
     await load();
   } catch (error) {
     if (error !== "cancel" && error !== "close") ElMessage.error(error.message);
+  }
+}
+
+function guardLabel(user) {
+  const guard = user.login_guard;
+  if (!guard) return "";
+  if (guard.permanent) return "永久冻结";
+  if (guard.frozen) return "临时冻结";
+  if (guard.stage === 1) return "冷却中";
+  return "";
+}
+
+async function unfreeze(user) {
+  const guard = user.login_guard || {};
+  try {
+    await ElMessageBox.confirm(
+      guard.permanent
+        ? `“${user.display_name}”已被永久冻结，必须手动解冻才能再次登录。确定解除？`
+        : `“${user.display_name}”当前处于${guard.frozen ? "临时冻结" : "登录冷却"}，会自动恢复。确定立即清除并撤销其会话？`,
+      "解除登录冻结",
+      { type: "warning", confirmButtonText: "解除冻结", cancelButtonText: "取消" },
+    );
+  } catch (error) {
+    if (error !== "cancel" && error !== "close") ElMessage.error(error.message);
+    return;
+  }
+  try {
+    await request(`/api/v1/users/${user.id}/unfreeze`, {
+      method: "POST",
+      body: JSON.stringify({ revoke_sessions: guard.permanent }),
+    });
+    ElMessage.success("登录冻结已解除");
+    await load();
+  } catch (error) {
+    ElMessage.error(error.message);
   }
 }
 
@@ -339,6 +375,7 @@ function command(action, user) {
   if (action === "permissions") openPermissions(user);
   if (action === "reset") resetPassword(user);
   if (action === "revoke") revokeSessions(user);
+  if (action === "unfreeze") unfreeze(user);
   if (action === "api-key") manageAPIKey(user);
   if (action === "binding") openBinding(user);
   if (action === "delete") remove(user);
@@ -429,6 +466,7 @@ function rowHasActions(user) {
   return canManage(user, "user.update")
     || canManage(user, "user.password.reset")
     || canManage(user, "user.sessions.revoke")
+    || (guardLabel(user) !== "" && canManage(user, "user.login.unfreeze"))
     || (canManage(user, "user.delete") && user.id !== sessionState.user.id)
     || canManageAPIKey(user)
     || isSuperAdmin.value;
@@ -515,11 +553,20 @@ onMounted(load);
             <span v-else class="muted-text">未绑定</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="100">
+        <el-table-column label="状态" width="130">
           <template #default="{ row }">
             <span class="account-status" :class="row.status">
               {{ row.status === "active" ? "正常" : "已禁用" }}
             </span>
+            <el-tag
+              v-if="guardLabel(row)"
+              class="inline-tag"
+              :type="row.login_guard?.permanent ? 'danger' : 'warning'"
+              effect="plain"
+              size="small"
+            >
+              {{ guardLabel(row) }}
+            </el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="active_sessions" label="会话" width="74" />
@@ -551,6 +598,12 @@ onMounted(load);
                   </el-dropdown-item>
                   <el-dropdown-item v-if="canManage(row, 'user.sessions.revoke')" command="revoke">
                     <ShieldOff :size="16" />撤销会话
+                  </el-dropdown-item>
+                  <el-dropdown-item
+                    v-if="guardLabel(row) && canManage(row, 'user.login.unfreeze')"
+                    command="unfreeze"
+                  >
+                    <ShieldCheck :size="16" />解除登录冻结
                   </el-dropdown-item>
                   <el-dropdown-item
                     v-if="canManage(row, 'user.delete') && row.id !== sessionState.user.id"

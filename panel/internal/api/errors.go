@@ -2,7 +2,9 @@ package api
 
 import (
 	"errors"
+	"math"
 	"net/http"
+	"strconv"
 
 	"PrismPanel/internal/auth"
 	"PrismPanel/internal/daemon"
@@ -10,9 +12,11 @@ import (
 )
 
 type APIError struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	VerifyURL string `json:"verify_url,omitempty"`
+	Code              string `json:"code"`
+	Message           string `json:"message"`
+	VerifyURL         string `json:"verify_url,omitempty"`
+	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
+	Frozen            bool   `json:"frozen,omitempty"`
 }
 
 func (e *APIError) Error() string {
@@ -38,7 +42,7 @@ func writeRequestError(writer http.ResponseWriter, err error) {
 			status = http.StatusNotFound
 		case "CONFLICT", "LAST_SUPER_ADMIN", "PROTECTED", "RESOURCE_IN_USE":
 			status = http.StatusConflict
-		case "RATE_LIMITED":
+		case "RATE_LIMITED", "LOGIN_COOLDOWN", "LOGIN_FROZEN", "LOGIN_THROTTLED":
 			status = http.StatusTooManyRequests
 		case "NEEDS_VERIFICATION":
 			status = http.StatusPreconditionRequired
@@ -53,7 +57,7 @@ func writeRequestError(writer http.ResponseWriter, err error) {
 		case "UPSTREAM_ERROR":
 			status = http.StatusBadGateway
 		}
-		writeJSON(writer, status, response{Success: false, Error: panelError})
+		writePanelError(writer, status, panelError)
 		return
 	case errors.Is(err, daemon.ErrDisconnected):
 		status = http.StatusServiceUnavailable
@@ -87,10 +91,21 @@ func writeRequestError(writer http.ResponseWriter, err error) {
 		status = http.StatusInternalServerError
 		panelError = apiError("INTERNAL", "面板内部错误")
 	}
+	writePanelError(writer, status, panelError)
+}
+
+func writePanelError(writer http.ResponseWriter, status int, panelError *APIError) {
+	if panelError.RetryAfterSeconds > 0 {
+		writer.Header().Set("Retry-After", strconv.Itoa(panelError.RetryAfterSeconds))
+	}
 	writeJSON(writer, status, response{Success: false, Error: panelError})
 }
 
 func publicError(err error) error {
+	var blocked *auth.LoginBlockedError
+	if errors.As(err, &blocked) {
+		return loginBlockedAPIError(blocked)
+	}
 	switch {
 	case errors.Is(err, auth.ErrInvalidCredentials):
 		return apiError("INVALID_CREDENTIALS", "用户名或密码错误")
@@ -114,5 +129,30 @@ func publicError(err error) error {
 		return apiError("RESOURCE_IN_USE", "该用户组仍有用户，不能删除")
 	default:
 		return err
+	}
+}
+
+func loginBlockedAPIError(blocked *auth.LoginBlockedError) *APIError {
+	code := "LOGIN_COOLDOWN"
+	message := "登录尝试过于频繁，请稍后再试"
+	if blocked.Source == "ip" {
+		code = "LOGIN_THROTTLED"
+	}
+	if blocked.Frozen || blocked.Permanent {
+		code = "LOGIN_FROZEN"
+		message = "账号已冻结，请联系超级管理员解冻"
+		if !blocked.Permanent {
+			message = "账号已临时冻结，请稍后再试"
+		}
+	} else if blocked.Source == "account" {
+		message = "密码错误次数过多，请稍后再试"
+	}
+	retryAfter := 0
+	if blocked.RetryAfter > 0 {
+		retryAfter = int(math.Ceil(blocked.RetryAfter.Seconds()))
+	}
+	return &APIError{
+		Code: code, Message: message, RetryAfterSeconds: retryAfter,
+		Frozen: blocked.Frozen || blocked.Permanent,
 	}
 }

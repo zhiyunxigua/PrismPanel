@@ -40,6 +40,7 @@ type User struct {
 	HasOverrides   bool             `json:"has_permission_overrides"`
 	ActiveSessions int              `json:"active_sessions"`
 	PlayerBinding  *PlayerBinding   `json:"player_binding,omitempty"`
+	LoginGuard     *LoginGuardState `json:"login_guard,omitempty"`
 }
 
 func (u User) IsSuperAdmin() bool {
@@ -99,6 +100,21 @@ type UserGroupSummary struct {
 	Name string `json:"name"`
 }
 
+// LoginGuardState is the login throttle/freeze state surfaced on user payloads.
+type LoginGuardState struct {
+	Stage             int        `json:"stage"`
+	Frozen            bool       `json:"frozen"`
+	Permanent         bool       `json:"permanent"`
+	FailedAttempts    int        `json:"failed_attempts"`
+	RetryAfterSeconds int        `json:"retry_after_seconds,omitempty"`
+	CooldownUntil     *time.Time `json:"cooldown_until,omitempty"`
+	FrozenUntil       *time.Time `json:"frozen_until,omitempty"`
+	FrozenAt          *time.Time `json:"frozen_at,omitempty"`
+	FrozenReason      string     `json:"frozen_reason,omitempty"`
+	UnfrozenAt        *time.Time `json:"unfrozen_at,omitempty"`
+	UnfrozenBy        string     `json:"unfrozen_by,omitempty"`
+}
+
 type UserGroup struct {
 	Code        string    `json:"code"`
 	Name        string    `json:"name"`
@@ -144,6 +160,9 @@ type AuditLog struct {
 	SessionID        string         `json:"session_id,omitempty"`
 	ActorUsername    string         `json:"actor_username"`
 	ActorDisplayName string         `json:"actor_display_name"`
+	AuthMethod       string         `json:"auth_method,omitempty"`
+	CredentialID     string         `json:"credential_id,omitempty"`
+	Client           string         `json:"client,omitempty"`
 	SourceIP         string         `json:"source_ip"`
 	UserAgent        string         `json:"user_agent"`
 	Action           string         `json:"action"`
@@ -151,9 +170,28 @@ type AuditLog struct {
 	ResourceID       string         `json:"resource_id"`
 	ResourceName     string         `json:"resource_name"`
 	RiskLevel        string         `json:"risk_level"`
+	Alert            bool           `json:"alert,omitempty"`
+	AlertSeverity    string         `json:"alert_severity,omitempty"`
 	Success          bool           `json:"success"`
 	ErrorCode        string         `json:"error_code,omitempty"`
 	Detail           map[string]any `json:"detail,omitempty"`
+}
+
+// AuditFilter is the query shape of the operation log page. Every field is
+// optional; zero values are ignored.
+type AuditFilter struct {
+	Search     string
+	Action     string
+	Actor      string
+	RiskLevel  string
+	AuthMethod string
+	Client     string
+	Alert      *bool
+	Success    *bool
+	From       *time.Time
+	To         *time.Time
+	Page       int
+	PageSize   int
 }
 
 type AuditList struct {
@@ -190,6 +228,8 @@ type FileOperation struct {
 	SessionID        string         `json:"session_id,omitempty"`
 	ActorUsername    string         `json:"actor_username"`
 	ActorDisplayName string         `json:"actor_display_name"`
+	AuthMethod       string         `json:"auth_method,omitempty"`
+	CredentialID     string         `json:"credential_id,omitempty"`
 	SourceIP         string         `json:"source_ip"`
 	UserAgent        string         `json:"user_agent"`
 	Action           string         `json:"action"`

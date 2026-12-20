@@ -4,10 +4,13 @@ import { useRouter } from "vue-router";
 import { Activity, AlertTriangle, Boxes, RefreshCw, Server, ShieldAlert } from "lucide-vue-next";
 import { ElMessage } from "element-plus";
 import { request } from "../api";
+import { hasPermission } from "../session";
+import { auditActionLabel, clientLabels } from "../audit";
 
 const router = useRouter();
 const loading = ref(false);
-const dashboard = ref({ summary: {}, nodes: [] });
+const dashboard = ref({ summary: {}, nodes: [], alerts: [] });
+const canAck = hasPermission("alert.acknowledge");
 let refreshTimer;
 const statusLabels = { CONNECTING: "连接中", ONLINE: "在线", DEGRADED: "能力异常", OFFLINE: "离线", DISABLED: "已禁用" };
 
@@ -20,6 +23,25 @@ async function refresh(silent = false) {
   } finally {
     if (!silent) loading.value = false;
   }
+}
+
+async function acknowledge(alert) {
+  try {
+    await request(`/api/v1/alerts/${alert.id}/ack`, { method: "POST", body: "{}" });
+    ElMessage.success("告警已确认");
+    await refresh(true);
+  } catch (error) {
+    ElMessage.error(error.message);
+  }
+}
+
+function actionLabel(alert) {
+  return auditActionLabel(alert.action);
+}
+
+function sourceLabel(alert) {
+  if (alert.auth_method === "api_key") return "API KEY";
+  return clientLabels[alert.client] || "面板";
 }
 
 function formatDate(value) {
@@ -81,6 +103,38 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer));
         </div>
       </button>
       <div v-if="!loading && !dashboard.nodes.length" class="empty-state"><Server :size="26" /><strong>暂无可查看的节点</strong></div>
+    </section>
+
+    <section v-if="dashboard.alerts?.length" class="alert-banner" aria-label="安全告警">
+      <div class="alert-banner-head">
+        <ShieldAlert :size="18" />
+        <strong>安全告警</strong>
+        <span>{{ dashboard.summary.active_alerts }} 条待处理（近 7 天）</span>
+      </div>
+      <ul class="alert-list">
+        <li v-for="alert in dashboard.alerts" :key="alert.id" :class="alert.severity">
+          <div class="alert-main">
+            <strong>{{ actionLabel(alert) }}</strong>
+            <small>
+              {{ alert.actor_display_name }}（{{ alert.actor_username }}）
+              · {{ sourceLabel(alert) }}
+              · {{ formatDate(alert.created_at) }}
+              <template v-if="alert.source_ip"> · {{ alert.source_ip }}</template>
+            </small>
+            <small v-if="alert.resource_name">资源：{{ alert.resource_name }}</small>
+          </div>
+          <div class="alert-side">
+            <el-tag :type="alert.severity === 'critical' ? 'danger' : 'warning'" effect="plain" size="small">
+              {{ alert.severity === "critical" ? "严重" : "高风险" }}
+            </el-tag>
+            <span v-if="alert.occurrence_count > 1" class="alert-count">×{{ alert.occurrence_count }}</span>
+            <el-button v-if="canAck" size="small" text @click.stop="acknowledge(alert)">确认</el-button>
+          </div>
+        </li>
+      </ul>
+      <p v-if="dashboard.summary.active_alerts > dashboard.alerts.length" class="alert-more">
+        仅有权限查看最近 5 条，其余 {{ dashboard.summary.active_alerts - dashboard.alerts.length }} 条请点击顶部「用户日志」查看。
+      </p>
     </section>
   </div>
 </template>

@@ -32,13 +32,14 @@ func (s *Store) CreateFileOperation(ctx context.Context, operation FileOperation
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO file_operations
 		(id, request_id, created_at, expires_at, actor_user_id, session_id, actor_username,
-		 actor_display_name, source_ip, user_agent, action, node_id, resource_type,
-		 resource_id, status, error_code, detail)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 actor_display_name, auth_method, credential_id, source_ip, user_agent, action, node_id,
+		 resource_type, resource_id, status, error_code, detail)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		operation.ID, operation.RequestID, operation.CreatedAt, operation.ExpiresAt, actorID,
 		operation.SessionID, operation.ActorUsername, operation.ActorDisplayName,
-		operation.SourceIP, operation.UserAgent, operation.Action, operation.NodeID,
-		operation.ResourceType, operation.ResourceID, operation.Status, operation.ErrorCode, detail)
+		operation.AuthMethod, operation.CredentialID, operation.SourceIP, operation.UserAgent,
+		operation.Action, operation.NodeID, operation.ResourceType, operation.ResourceID,
+		operation.Status, operation.ErrorCode, detail)
 	if err != nil {
 		return FileOperation{}, err
 	}
@@ -53,7 +54,8 @@ func (s *Store) CompleteFileOperation(ctx context.Context, id, nodeID string, su
 	defer tx.Rollback()
 	operation, err := readFileOperation(tx.QueryRowContext(ctx, `SELECT id, request_id, created_at,
 		expires_at, completed_at, actor_user_id, session_id, actor_username, actor_display_name,
-		source_ip, user_agent, action, node_id, resource_type, resource_id, status, error_code, detail
+		auth_method, credential_id, source_ip, user_agent, action, node_id, resource_type,
+		resource_id, status, error_code, detail
 		FROM file_operations WHERE id = ? AND node_id = ? FOR UPDATE`, id, nodeID))
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -126,7 +128,8 @@ func readFileOperation(row fileOperationRow) (FileOperation, error) {
 	var detail []byte
 	err := row.Scan(&operation.ID, &operation.RequestID, &operation.CreatedAt, &operation.ExpiresAt,
 		&completedAt, &actorID, &operation.SessionID, &operation.ActorUsername,
-		&operation.ActorDisplayName, &operation.SourceIP, &operation.UserAgent, &operation.Action,
+		&operation.ActorDisplayName, &operation.AuthMethod, &operation.CredentialID,
+		&operation.SourceIP, &operation.UserAgent, &operation.Action,
 		&operation.NodeID, &operation.ResourceType, &operation.ResourceID, &operation.Status,
 		&operation.ErrorCode, &detail)
 	if actorID.Valid {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -38,6 +39,7 @@ func main() {
 
 func run() error {
 	configPath := flag.String("config", "panel.yaml", "path to panel YAML configuration")
+	unlockUser := flag.String("unlock-user", "", "clear the login freeze for one account and exit")
 	flag.Parse()
 	cfg, created, err := config.LoadOrCreate(*configPath)
 	if err != nil {
@@ -53,6 +55,9 @@ func run() error {
 		return err
 	}
 	defer repository.Close()
+	if *unlockUser != "" {
+		return unlockLogin(openContext, repository, *unlockUser)
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve panel executable: %w", err)
@@ -167,6 +172,7 @@ func run() error {
 		}
 	})
 	go expireFileOperations(ctx, repository)
+	go purgeAuditLogs(ctx, repository)
 	nodeService, err := nodes.NewService(repository, connectionManager, masterKey)
 	if err != nil {
 		return err
@@ -203,6 +209,23 @@ func run() error {
 	return httpServer.Shutdown(shutdownContext)
 }
 
+func unlockLogin(ctx context.Context, repository *store.Store, username string) error {
+	normalized := strings.ToLower(strings.TrimSpace(username))
+	if normalized == "" {
+		return errors.New("-unlock-user requires a username")
+	}
+	changed, err := repository.UnfreezeLoginGuard(ctx, normalized, "command-line", time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if !changed {
+		slog.Info("no login freeze found", "username", normalized)
+		return nil
+	}
+	slog.Info("login freeze cleared", "username", normalized)
+	return nil
+}
+
 func writeFileOperationAudit(ctx context.Context, repository *store.Store, operation store.FileOperation, success bool, errorCode string) {
 	risk := "high"
 	if operation.Action == "file.delete" {
@@ -213,15 +236,53 @@ func writeFileOperationAudit(ctx context.Context, repository *store.Store, opera
 		detail = make(map[string]any)
 	}
 	detail["node_id"] = operation.NodeID
+	client := ""
+	if operation.AuthMethod == "api_key" {
+		client = "api"
+	}
 	if err := repository.CreateAudit(ctx, store.AuditLog{
 		RequestID: operation.RequestID, ActorUserID: operation.ActorUserID,
 		SessionID: operation.SessionID, ActorUsername: operation.ActorUsername,
-		ActorDisplayName: operation.ActorDisplayName, SourceIP: operation.SourceIP,
+		ActorDisplayName: operation.ActorDisplayName, AuthMethod: operation.AuthMethod,
+		CredentialID: operation.CredentialID, Client: client,
+		SourceIP:  operation.SourceIP,
 		UserAgent: operation.UserAgent, Action: operation.Action, ResourceType: "file",
 		ResourceID: operation.ID, RiskLevel: risk, Success: success,
 		ErrorCode: errorCode, Detail: detail,
 	}); err != nil {
 		slog.Error("write file operation audit", "operation_id", operation.ID, "error", err)
+	}
+}
+
+// purgeAuditLogs keeps the audit table bounded: ordinary entries for six
+// months, high risk entries for two years. Login throttle rows are pruned at
+// the same time so password guessing can not grow them forever.
+func purgeAuditLogs(ctx context.Context, repository *store.Store) {
+	const (
+		normalRetention   = 180 * 24 * time.Hour
+		highRiskRetention = 720 * 24 * time.Hour
+	)
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			now := time.Now().UTC()
+			cleanupContext, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if _, err := repository.PurgeAudit(
+				cleanupContext, now.Add(-normalRetention), now.Add(-highRiskRetention), 5000,
+			); err != nil {
+				slog.Error("purge audit logs", "error", err)
+			}
+			if err := repository.CleanupLoginSecurity(
+				cleanupContext, now, now.Add(-30*24*time.Hour),
+			); err != nil {
+				slog.Error("cleanup login security state", "error", err)
+			}
+			cancel()
+		}
 	}
 }
 

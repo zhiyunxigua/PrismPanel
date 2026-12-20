@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   Activity,
@@ -8,6 +8,7 @@ import {
   CalendarClock,
   ChevronDown,
   Download,
+  FileClock,
   Gamepad2,
   Gauge,
   Inbox,
@@ -33,6 +34,8 @@ import { ElMessage } from "element-plus";
 import { changePassword, hasPermission, logout, sessionState } from "../session";
 import { checkWinAppUpdate, installWinAppUpdate, isWinApp } from "../runtime";
 import { currentTheme, toggleTheme } from "../theme";
+import { request } from "../api";
+import { auditActionLabel, riskTypes } from "../audit";
 import TaskRunDrawer from "../components/TaskRunDrawer.vue";
 
 const route = useRoute();
@@ -43,6 +46,13 @@ const passwordDialogOpen = ref(false);
 const taskDrawerOpen = ref(false);
 const taskRunningCount = ref(0);
 const alertDrawerOpen = ref(false);
+const alerts = ref([]);
+const alertTotal = ref(0);
+const alertLoading = ref(false);
+const canViewAlerts = computed(() => hasPermission("alert.view"));
+const canAckAlerts = computed(() => hasPermission("alert.acknowledge"));
+const canViewAudit = computed(() => hasPermission("audit.view"));
+let alertTimer;
 const passwordSubmitting = ref(false);
 const winAppUpdateOpen = ref(false);
 const winAppUpdateInstalling = ref(false);
@@ -54,7 +64,47 @@ const passwordForm = ref({
   confirmPassword: "",
 });
 
-onMounted(checkForWinAppUpdate);
+onMounted(() => {
+  checkForWinAppUpdate();
+  loadAlerts();
+  alertTimer = window.setInterval(loadAlerts, 30000);
+});
+onBeforeUnmount(() => window.clearInterval(alertTimer));
+
+async function loadAlerts() {
+  if (!canViewAlerts.value) return;
+  alertLoading.value = true;
+  try {
+    const data = await request("/api/v1/alerts?limit=20");
+    alerts.value = data.items || [];
+    alertTotal.value = data.total || alerts.value.length;
+  } catch {
+    // The bell is decorative for accounts without alert.view.
+  } finally {
+    alertLoading.value = false;
+  }
+}
+
+async function acknowledgeAlert(alert) {
+  try {
+    await request(`/api/v1/alerts/${alert.id}/ack`, { method: "POST", body: "{}" });
+    ElMessage.success("告警已确认");
+    await loadAlerts();
+  } catch (error) {
+    ElMessage.error(error.message);
+  }
+}
+
+function alertTime(value) {
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  }).format(new Date(value));
+}
+
+function openAuditLogs() {
+  alertDrawerOpen.value = false;
+  router.push({ name: "audit-logs" });
+}
 
 async function checkForWinAppUpdate() {
   if (!isWinApp()) return;
@@ -223,6 +273,17 @@ async function submitPassword() {
         </div>
 
         <div class="topbar-actions">
+          <el-tooltip v-if="canViewAudit" content="查看所有人的操作日志" placement="bottom">
+            <button
+              class="topbar-nav-button"
+              :class="{ active: route.name === 'audit-logs' }"
+              type="button"
+              @click="router.push({ name: 'audit-logs' })"
+            >
+              <FileClock :size="16" />
+              <span>用户日志</span>
+            </button>
+          </el-tooltip>
           <el-tooltip :content="isDarkTheme ? '切换为亮色主题' : '切换为暗色主题'" placement="bottom">
             <button
               class="icon-control theme-control"
@@ -241,10 +302,10 @@ async function submitPassword() {
               <span>{{ taskRunningCount }}</span>
             </button>
           </el-tooltip>
-          <el-tooltip content="告警" placement="bottom">
-            <button class="icon-control count-control" type="button" aria-label="告警" @click="alertDrawerOpen = true">
+          <el-tooltip v-if="canViewAlerts" content="安全告警" placement="bottom">
+            <button class="icon-control count-control" type="button" aria-label="安全告警" @click="alertDrawerOpen = true">
               <Bell :size="19" />
-              <span>0</span>
+              <span>{{ alertTotal }}</span>
             </button>
           </el-tooltip>
 
@@ -311,8 +372,32 @@ async function submitPassword() {
     v-model="taskDrawerOpen"
     @running-count="taskRunningCount = $event"
   />
-  <el-drawer v-model="alertDrawerOpen" title="告警" size="min(420px, 92vw)">
-    <div class="drawer-empty"><Inbox :size="24" /><span>暂无未处理告警</span></div>
+  <el-drawer v-model="alertDrawerOpen" title="安全告警（近 7 天）" size="min(460px, 92vw)">
+    <div v-if="alertLoading && !alerts.length" v-loading="true" class="drawer-loading" />
+    <div v-else-if="!alerts.length" class="drawer-empty"><Inbox :size="24" /><span>暂无未处理告警</span></div>
+    <ul v-else class="topbar-alert-list">
+      <li v-for="alert in alerts" :key="alert.id">
+        <div class="topbar-alert-head">
+          <el-tag :type="riskTypes[alert.severity]" effect="dark" size="small">
+            {{ alert.severity === "critical" ? "严重" : "警告" }}
+          </el-tag>
+          <strong>{{ auditActionLabel(alert.action) }}</strong>
+        </div>
+        <small>
+          {{ alert.actor_display_name }}（{{ alert.actor_username }}）
+          · {{ alert.auth_method === "api_key" ? "API KEY" : "面板" }}
+          · {{ alertTime(alert.created_at) }}
+        </small>
+        <small v-if="alert.resource_name">资源：{{ alert.resource_name }}</small>
+        <div class="topbar-alert-actions">
+          <span v-if="alert.occurrence_count > 1" class="alert-count">×{{ alert.occurrence_count }}</span>
+          <el-button v-if="canAckAlerts" size="small" text @click="acknowledgeAlert(alert)">确认</el-button>
+        </div>
+      </li>
+    </ul>
+    <template #footer>
+      <el-button v-if="canViewAudit" text @click="openAuditLogs">查看用户日志</el-button>
+    </template>
   </el-drawer>
 
   <el-dialog

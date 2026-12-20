@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Boxes, LogIn, Moon, Settings, Sun, Trash2 } from "lucide-vue-next";
 import { ElMessage, ElMessageBox } from "element-plus";
@@ -21,6 +21,9 @@ const accounts = ref([]);
 const selectedAccountID = ref("");
 const manualMode = ref(true);
 const form = reactive({ username: "", password: "", remember: false });
+const cooldownSeconds = ref(0);
+let cooldownTimer;
+const submitDisabled = computed(() => submitting.value || cooldownSeconds.value > 0);
 const savedMode = computed(() => (
   isWinApp() && sessionState.initialized && accounts.value.length > 0 && !manualMode.value
 ));
@@ -47,6 +50,29 @@ const rules = {
 };
 
 onMounted(loadSavedAccounts);
+onBeforeUnmount(stopCooldown);
+
+function startCooldown(seconds, message) {
+  stopCooldown();
+  if (message) errorMessage.value = message;
+  cooldownSeconds.value = Math.max(0, Math.floor(seconds));
+  if (cooldownSeconds.value <= 0) return;
+  cooldownTimer = window.setInterval(() => {
+    cooldownSeconds.value = Math.max(0, cooldownSeconds.value - 1);
+    if (cooldownSeconds.value === 0) stopCooldown();
+  }, 1000);
+}
+
+function stopCooldown() {
+  if (cooldownTimer) window.clearInterval(cooldownTimer);
+  cooldownTimer = undefined;
+}
+
+function formatCooldown(seconds) {
+  const minutes = Math.floor(seconds / 60);
+  const rest = String(seconds % 60).padStart(2, "0");
+  return minutes > 0 ? `${minutes}:${rest}` : `${seconds} 秒`;
+}
 
 async function loadSavedAccounts() {
   if (!isWinApp() || !sessionState.initialized) return;
@@ -84,7 +110,17 @@ async function runLogin(operation) {
     const redirect = typeof route.query.redirect === "string" ? route.query.redirect : "/";
     await router.replace(redirect);
   } catch (error) {
-    errorMessage.value = error.message || "用户名或密码错误";
+    const retryAfter = Number(error?.retryAfterSeconds) || 0;
+    const throttled = ["LOGIN_COOLDOWN", "LOGIN_THROTTLED", "LOGIN_FROZEN"].includes(error?.code);
+    if (throttled && retryAfter > 0) {
+      errorMessage.value = error.message || "登录尝试过于频繁，请稍后再试";
+      startCooldown(retryAfter, error.message);
+    } else if (throttled) {
+      stopCooldown();
+      errorMessage.value = "该账号已冻结，请联系超级管理员解冻";
+    } else {
+      errorMessage.value = error.message || "用户名或密码错误";
+    }
   } finally {
     submitting.value = false;
   }
@@ -171,8 +207,11 @@ function formatLoginTime(value) {
           </el-tooltip>
         </div>
         <div v-if="errorMessage" class="form-error" role="alert">{{ errorMessage }}</div>
+        <div v-if="cooldownSeconds > 0" class="form-hint" role="status">
+          冷却中，请等待 {{ formatCooldown(cooldownSeconds) }} 后重试
+        </div>
         <div class="saved-login-actions">
-          <el-button type="primary" :loading="submitting" native-type="submit">
+          <el-button type="primary" :loading="submitting" :disabled="submitDisabled" native-type="submit">
             <LogIn v-if="!submitting" :size="16" />登录
           </el-button>
           <el-button :disabled="submitting" @click="useOtherAccount">使用其他账号登录</el-button>
@@ -202,7 +241,10 @@ function formatLoginTime(value) {
           保存账号和密码
         </el-checkbox>
         <div v-if="errorMessage" class="form-error" role="alert">{{ errorMessage }}</div>
-        <el-button class="login-submit" type="primary" :loading="submitting" native-type="submit">
+        <div v-if="cooldownSeconds > 0" class="form-hint" role="status">
+          冷却中，请等待 {{ formatCooldown(cooldownSeconds) }} 后重试
+        </div>
+        <el-button class="login-submit" type="primary" :loading="submitting" :disabled="submitDisabled" native-type="submit">
           <LogIn v-if="!submitting" :size="16" />
           {{ sessionState.initialized ? "登录" : "创建并登录" }}
         </el-button>

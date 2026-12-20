@@ -10,6 +10,8 @@ export class ApiError extends Error {
     this.stage = options.stage || "";
     this.details = Array.isArray(options.details) ? options.details : [];
     this.retryable = Boolean(options.retryable);
+    this.retryAfterSeconds = Number(options.retry_after_seconds) || 0;
+    this.frozen = Boolean(options.frozen);
   }
 }
 

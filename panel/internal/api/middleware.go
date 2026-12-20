@@ -1,11 +1,15 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"PrismPanel/internal/store"
@@ -13,6 +17,55 @@ import (
 
 type sessionContextKey struct{}
 type requestIDContextKey struct{}
+type auditRecorderContextKey struct{}
+
+// auditRecorder flags whether a request produced an explicit business audit
+// entry. The authenticated middleware uses it to add a safety net entry for any
+// mutating request whose handler forgot to record itself.
+type auditRecorder struct {
+	recorded bool
+}
+
+func markAuditRecorded(request *http.Request) {
+	if recorder, ok := request.Context().Value(auditRecorderContextKey{}).(*auditRecorder); ok {
+		recorder.recorded = true
+	}
+}
+
+func auditRecorded(request *http.Request) bool {
+	recorder, ok := request.Context().Value(auditRecorderContextKey{}).(*auditRecorder)
+	return ok && recorder.recorded
+}
+
+// statusWriter remembers the response status without dropping the optional
+// interfaces (Hijacker, Flusher) some handlers rely on.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("underlying response writer does not support hijacking")
+	}
+	return hijacker.Hijack()
+}
+
+func (w *statusWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
 
 func (s *Server) withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -52,8 +105,53 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		ctx := context.WithValue(request.Context(), sessionContextKey{}, session)
-		next(writer, request.WithContext(ctx))
+		ctx = context.WithValue(ctx, auditRecorderContextKey{}, &auditRecorder{})
+		request = request.WithContext(ctx)
+		if strings.HasPrefix(request.URL.Path, "/api/v1/ws/") {
+			// WebSocket upgrades need the raw writer; those endpoints record
+			// their own audit entries anyway.
+			next(writer, request)
+			return
+		}
+		tracker := &statusWriter{ResponseWriter: writer, status: http.StatusOK}
+		next(tracker, request)
+		s.recordUnclassified(request, tracker.status)
 	}
+}
+
+// recordUnclassified is the audit safety net: any mutating authenticated
+// request that produced no explicit business entry is still written to the log,
+// so a new endpoint can not silently bypass auditing.
+func (s *Server) recordUnclassified(request *http.Request, status int) {
+	if auditRecorded(request) || excludedFromUnclassifiedAudit(request.URL.Path) {
+		return
+	}
+	switch request.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return
+	}
+	detail := map[string]any{
+		"method": request.Method, "path": request.URL.Path, "status": status, "unclassified": true,
+	}
+	entry := s.buildAuditEntry(request, "api.mutation", "", "", detail, nil)
+	if status >= http.StatusBadRequest {
+		entry.Success = false
+		entry.ErrorCode = "HTTP_" + strconv.Itoa(status)
+	}
+	entry.RiskLevel = "normal"
+	s.writeAudit(entry)
+}
+
+// excludedFromUnclassifiedAudit lists streaming or chunked endpoints that carry
+// their own audit records (file operations) or would otherwise emit one entry
+// per chunk.
+func excludedFromUnclassifiedAudit(path string) bool {
+	for _, prefix := range []string{"/api/v1/ws/", "/api/v1/files/proxy/"} {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) requireSuperAdmin(next http.HandlerFunc) http.HandlerFunc {

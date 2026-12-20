@@ -8,6 +8,7 @@ const PanelSetupView = () => import("./views/PanelSetupView.vue");
 const OverviewView = () => import("./views/OverviewView.vue");
 const JoinGameView = () => import("./views/JoinGameView.vue");
 const UsersView = () => import("./views/UsersView.vue");
+const AuditLogView = () => import("./views/AuditLogView.vue");
 const NodesView = () => import("./views/NodesView.vue");
 const NodeDetailView = () => import("./views/NodeDetailView.vue");
 const ServersView = () => import("./views/ServersView.vue");
@@ -106,6 +107,12 @@ const routes = [
         name: "users",
         component: UsersView,
         meta: { title: "用户", permission: "user.view" },
+      },
+      {
+        path: "audit-logs",
+        name: "audit-logs",
+        component: AuditLogView,
+        meta: { title: "用户日志", permission: "audit.view" },
       },
       {
         path: "firewall",

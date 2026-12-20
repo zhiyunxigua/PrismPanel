@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"PrismPanel/internal/store"
 )
@@ -151,11 +152,12 @@ func (s *Server) handleAudit(writer http.ResponseWriter, request *http.Request) 
 	if page < 1 {
 		page = 1
 	}
-	if pageSize < 1 || pageSize > 100 {
+	if pageSize < 1 || pageSize > 200 {
 		pageSize = 20
 	}
+	query := request.URL.Query()
 	var success *bool
-	if value := request.URL.Query().Get("success"); value != "" {
+	if value := query.Get("success"); value != "" {
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {
 			writeRequestError(writer, apiError("INVALID_REQUEST", "操作结果筛选无效"))
@@ -163,17 +165,90 @@ func (s *Server) handleAudit(writer http.ResponseWriter, request *http.Request) 
 		}
 		success = &parsed
 	}
-	result, err := s.store.ListAudit(
-		request.Context(),
-		strings.TrimSpace(request.URL.Query().Get("search")),
-		strings.TrimSpace(request.URL.Query().Get("action")),
-		success,
-		page,
-		pageSize,
-	)
+	riskLevel := strings.TrimSpace(query.Get("risk_level"))
+	if riskLevel != "" && riskLevel != "normal" && riskLevel != "high" && riskLevel != "critical" {
+		writeRequestError(writer, apiError("INVALID_REQUEST", "风险等级筛选无效"))
+		return
+	}
+	authMethod := strings.TrimSpace(query.Get("auth_method"))
+	switch authMethod {
+	case "", "password", "api_key", "anonymous":
+	default:
+		writeRequestError(writer, apiError("INVALID_REQUEST", "认证方式筛选无效"))
+		return
+	}
+	client := strings.TrimSpace(query.Get("client"))
+	switch client {
+	case "", "web", "winapp", "api":
+	default:
+		writeRequestError(writer, apiError("INVALID_REQUEST", "客户端筛选无效"))
+		return
+	}
+	from, err := parseAuditTime(query.Get("from"))
+	if err != nil {
+		writeRequestError(writer, apiError("INVALID_REQUEST", "开始时间格式无效"))
+		return
+	}
+	to, err := parseAuditTime(query.Get("to"))
+	if err != nil {
+		writeRequestError(writer, apiError("INVALID_REQUEST", "结束时间格式无效"))
+		return
+	}
+	var alert *bool
+	if value := query.Get("alert"); value != "" {
+		parsed, parseErr := strconv.ParseBool(value)
+		if parseErr != nil {
+			writeRequestError(writer, apiError("INVALID_REQUEST", "告警筛选无效"))
+			return
+		}
+		alert = &parsed
+	}
+	result, err := s.store.ListAudit(request.Context(), store.AuditFilter{
+		Search:     strings.TrimSpace(query.Get("search")),
+		Action:     strings.TrimSpace(query.Get("action")),
+		Actor:      strings.TrimSpace(query.Get("actor")),
+		RiskLevel:  riskLevel,
+		AuthMethod: authMethod,
+		Client:     client,
+		Alert:      alert,
+		Success:    success,
+		From:       from,
+		To:         to,
+		Page:       page,
+		PageSize:   pageSize,
+	})
 	if err != nil {
 		writeRequestError(writer, err)
 		return
 	}
 	writeSuccess(writer, result)
+}
+
+// handleAuditActions exposes the action codes present in the log so the filter
+// dropdown only offers values that actually exist.
+func (s *Server) handleAuditActions(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		methodNotAllowed(writer, "GET")
+		return
+	}
+	actions, err := s.store.AuditActions(request.Context())
+	if err != nil {
+		writeRequestError(writer, err)
+		return
+	}
+	writeSuccess(writer, map[string]any{"items": actions})
+}
+
+func parseAuditTime(value string) (*time.Time, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05", "2006-01-02"} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			result := parsed.UTC()
+			return &result, nil
+		}
+	}
+	return nil, store.ErrNotFound
 }

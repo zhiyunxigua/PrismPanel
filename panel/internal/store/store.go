@@ -36,7 +36,7 @@ func Open(ctx context.Context, cfg config.DatabaseConfig) (*Store, error) {
 }
 
 var logicalTablePattern = regexp.MustCompile(
-	`\b(api_keys|instance_admins|user_permission_overrides|group_permissions|user_preferences|user_groups|user_player_bindings|ticket_grants|sessions|users|nodes|audit_logs|file_operations|operator_state|operators|scheduled_task_targets|scheduled_tasks|task_run_targets|task_runs|plugin_artifacts_v2|plugin_artifacts|proxy_sync_owners|proxy_sync_rules|plugin_deploy_preferences|net_game_observations|net_game_collection_runs|net_games)\b`,
+	`\b(schema_migrations|login_guards|login_ip_attempts|audit_alerts|api_keys|instance_admins|user_permission_overrides|group_permissions|user_preferences|user_groups|user_player_bindings|ticket_grants|sessions|users|nodes|audit_logs|file_operations|operator_state|operators|scheduled_task_targets|scheduled_tasks|task_run_targets|task_runs|plugin_artifacts_v2|plugin_artifacts|proxy_sync_owners|proxy_sync_rules|plugin_deploy_preferences|net_game_observations|net_game_collection_runs|net_games)\b`,
 )
 
 type database struct {
@@ -142,6 +142,30 @@ func (s *Store) initializeSchema(ctx context.Context) error {
 			KEY idx_sessions_user_active (user_id, revoked_at),
 			KEY idx_sessions_expiry (expires_at, idle_expires_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE IF NOT EXISTS login_guards (
+			username VARCHAR(64) NOT NULL PRIMARY KEY,
+			user_id CHAR(32) CHARACTER SET ascii NULL,
+			failed_attempts INT NOT NULL DEFAULT 0,
+			stage TINYINT NOT NULL DEFAULT 0,
+			last_failed_at DATETIME(6) NULL,
+			cooldown_until DATETIME(6) NULL,
+			frozen_until DATETIME(6) NULL,
+			frozen_at DATETIME(6) NULL,
+			frozen_reason VARCHAR(200) NOT NULL DEFAULT '',
+			unfrozen_at DATETIME(6) NULL,
+			unfrozen_by VARCHAR(64) NOT NULL DEFAULT '',
+			updated_at DATETIME(6) NOT NULL,
+			KEY idx_login_guards_stage (stage, updated_at),
+			CONSTRAINT fk_login_guards_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE IF NOT EXISTS login_ip_attempts (
+			ip VARCHAR(45) CHARACTER SET ascii NOT NULL PRIMARY KEY,
+			window_started_at DATETIME(6) NOT NULL,
+			failures INT NOT NULL DEFAULT 0,
+			blocked_until DATETIME(6) NULL,
+			updated_at DATETIME(6) NOT NULL,
+			KEY idx_login_ip_attempts_updated (updated_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 		`CREATE TABLE IF NOT EXISTS api_keys (
 			id CHAR(32) CHARACTER SET ascii NOT NULL PRIMARY KEY,
 			user_id CHAR(32) CHARACTER SET ascii NOT NULL,
@@ -228,6 +252,9 @@ func (s *Store) initializeSchema(ctx context.Context) error {
 			session_id CHAR(64) CHARACTER SET ascii NOT NULL DEFAULT '',
 			actor_username VARCHAR(64) NOT NULL,
 			actor_display_name VARCHAR(100) NOT NULL,
+			auth_method VARCHAR(16) CHARACTER SET ascii NOT NULL DEFAULT '',
+			credential_id CHAR(32) CHARACTER SET ascii NOT NULL DEFAULT '',
+			client VARCHAR(16) CHARACTER SET ascii NOT NULL DEFAULT '',
 			source_ip VARCHAR(45) CHARACTER SET ascii NOT NULL,
 			user_agent VARCHAR(255) NOT NULL,
 			action VARCHAR(96) CHARACTER SET ascii NOT NULL,
@@ -235,13 +262,42 @@ func (s *Store) initializeSchema(ctx context.Context) error {
 			resource_id CHAR(32) CHARACTER SET ascii NOT NULL DEFAULT '',
 			resource_name VARCHAR(100) NOT NULL DEFAULT '',
 			risk_level VARCHAR(16) CHARACTER SET ascii NOT NULL,
+			alert TINYINT(1) NOT NULL DEFAULT 0,
+			alert_severity VARCHAR(16) CHARACTER SET ascii NOT NULL DEFAULT '',
 			success BOOLEAN NOT NULL,
 			error_code VARCHAR(64) CHARACTER SET ascii NOT NULL DEFAULT '',
 			detail JSON NULL,
 			KEY idx_audit_created (created_at),
 			KEY idx_audit_actor (actor_user_id, created_at),
 			KEY idx_audit_resource (resource_type, resource_id, created_at),
-			KEY idx_audit_action (action, created_at)
+			KEY idx_audit_action (action, created_at),
+			KEY idx_audit_alert (alert, created_at),
+			KEY idx_audit_auth (auth_method, created_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE IF NOT EXISTS audit_alerts (
+			id CHAR(32) CHARACTER SET ascii NOT NULL PRIMARY KEY,
+			audit_id CHAR(32) CHARACTER SET ascii NOT NULL,
+			severity VARCHAR(16) CHARACTER SET ascii NOT NULL,
+			action VARCHAR(96) CHARACTER SET ascii NOT NULL,
+			actor_user_id CHAR(32) CHARACTER SET ascii NULL,
+			actor_username VARCHAR(64) NOT NULL,
+			actor_display_name VARCHAR(100) NOT NULL,
+			auth_method VARCHAR(16) CHARACTER SET ascii NOT NULL DEFAULT '',
+			client VARCHAR(16) CHARACTER SET ascii NOT NULL DEFAULT '',
+			source_ip VARCHAR(45) CHARACTER SET ascii NOT NULL,
+			resource_type VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT '',
+			resource_id CHAR(32) CHARACTER SET ascii NOT NULL DEFAULT '',
+			resource_name VARCHAR(100) NOT NULL DEFAULT '',
+			detail JSON NULL,
+			occurrence_count INT NOT NULL DEFAULT 1,
+			created_at DATETIME(6) NOT NULL,
+			last_seen_at DATETIME(6) NOT NULL,
+			acked_by_user_id CHAR(32) CHARACTER SET ascii NULL,
+			acked_by_username VARCHAR(64) NOT NULL DEFAULT '',
+			acked_at DATETIME(6) NULL,
+			ack_note VARCHAR(500) NOT NULL DEFAULT '',
+			KEY idx_audit_alerts_open (acked_at, created_at),
+			KEY idx_audit_alerts_actor (actor_username, created_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 		`CREATE TABLE IF NOT EXISTS operator_state (
 			id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
@@ -273,6 +329,8 @@ func (s *Store) initializeSchema(ctx context.Context) error {
 			session_id CHAR(64) CHARACTER SET ascii NOT NULL DEFAULT '',
 			actor_username VARCHAR(64) NOT NULL,
 			actor_display_name VARCHAR(100) NOT NULL,
+			auth_method VARCHAR(16) CHARACTER SET ascii NOT NULL DEFAULT '',
+			credential_id CHAR(32) CHARACTER SET ascii NOT NULL DEFAULT '',
 			source_ip VARCHAR(45) CHARACTER SET ascii NOT NULL,
 			user_agent VARCHAR(255) NOT NULL,
 			action VARCHAR(96) CHARACTER SET ascii NOT NULL,
@@ -485,5 +543,5 @@ func (s *Store) initializeSchema(ctx context.Context) error {
 			return fmt.Errorf("initialize schema: %w", err)
 		}
 	}
-	return nil
+	return s.applyMigrations(ctx)
 }

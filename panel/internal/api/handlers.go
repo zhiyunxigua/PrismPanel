@@ -515,17 +515,51 @@ func (s *Server) handleDeployment(writer http.ResponseWriter, request *http.Requ
 }
 
 func (s *Server) record(request *http.Request, action, target string, detail any, err error) {
+	s.recordResource(request, action, target, "", detail, err)
+}
+
+// recordResource is record() with an explicit human readable resource name, so
+// the audit list can be searched by account/plugin/server name instead of an
+// opaque identifier.
+func (s *Server) recordResource(
+	request *http.Request,
+	action, target, resourceName string,
+	detail any,
+	err error,
+) {
+	s.writeAudit(s.buildAuditEntry(request, action, target, resourceName, detail, err))
+}
+
+// buildAuditEntry fills the actor and transport fields shared by every audit
+// record. It also marks the request as explicitly audited so the fallback
+// middleware does not add a duplicate "unclassified" entry.
+func (s *Server) buildAuditEntry(
+	request *http.Request,
+	action, target, resourceName string,
+	detail any,
+	err error,
+) store.AuditLog {
 	entry := store.AuditLog{
 		RequestID: requestID(request), Action: action, ResourceID: target,
+		ResourceName: resourceName,
 		ResourceType: resourceType(action), RiskLevel: riskLevel(action),
-		Success: err == nil, SourceIP: clientIP(request), UserAgent: request.UserAgent(),
-		Detail: detailMap(detail),
+		Success: err == nil, SourceIP: s.sourceIP(request), UserAgent: request.UserAgent(),
+		Detail: sanitizeAuditDetail(detailMap(detail)),
+	}
+	if entry.ResourceName == "" {
+		entry.ResourceName = resourceNameFromDetail(entry.Detail)
 	}
 	session := currentSession(request)
 	entry.ActorUserID = session.User.ID
 	if len(session.TokenHash) > 0 {
 		entry.SessionID = hex.EncodeToString(session.TokenHash)
 	}
+	entry.CredentialID = session.CredentialID
+	entry.AuthMethod = session.AuthMethod
+	if entry.AuthMethod == "" {
+		entry.AuthMethod = "password"
+	}
+	entry.Client = clientKind(request, entry.AuthMethod)
 	entry.ActorUsername = session.User.Username
 	entry.ActorDisplayName = session.User.DisplayName
 	var apiError *daemon.APIError
@@ -534,7 +568,41 @@ func (s *Server) record(request *http.Request, action, target string, detail any
 	} else {
 		entry.ErrorCode = errorCode(err)
 	}
-	s.writeAudit(entry)
+	markAuditRecorded(request)
+	return entry
+}
+
+// resourceNameFromDetail falls back to a readable name embedded in the detail
+// payload, so old call sites that still pass an empty resource name are at
+// least searchable by account, plugin or server name.
+func resourceNameFromDetail(detail map[string]any) string {
+	for _, key := range []string{"username", "name", "display_name", "plugin_id", "server_name", "task_name", "version"} {
+		value, ok := detail[key].(string)
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value != "" && len([]rune(value)) <= 100 {
+			return value
+		}
+	}
+	return ""
+}
+
+func clientKind(request *http.Request, authMethod string) string {
+	if authMethod == "api_key" {
+		return "api"
+	}
+	if value := strings.ToLower(strings.TrimSpace(request.Header.Get("X-Prism-Client"))); value != "" {
+		switch value {
+		case "winapp", "web", "api":
+			return value
+		}
+	}
+	if strings.Contains(strings.ToLower(request.UserAgent()), "wails") {
+		return "winapp"
+	}
+	return "web"
 }
 
 func resourceType(action string) string {
