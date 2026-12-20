@@ -110,15 +110,13 @@ func (m *Manager) ApplyServer(server model.ServerConfig) ([]string, error) {
 		targets[cfg.InstanceID] = cfg
 	}
 	locked := make([]*instance, 0)
+	defer func() { unlockOperations(locked) }()
 	for _, current := range m.instances {
 		current.mu.RLock()
 		sameServer := current.cfg.ServerID == server.ServerID
 		current.mu.RUnlock()
 		if sameServer {
 			if !current.op.TryLock() {
-				for _, item := range locked {
-					item.op.Unlock()
-				}
 				return nil, apperr.New("INSTANCE_BUSY", "实例正在执行其他操作")
 			}
 			locked = append(locked, current)
@@ -127,11 +125,6 @@ func (m *Manager) ApplyServer(server model.ServerConfig) ([]string, error) {
 			}
 		}
 	}
-	defer func() {
-		for _, item := range locked {
-			item.op.Unlock()
-		}
-	}()
 
 	warnings := make([]string, 0)
 	for id, cfg := range targets {
@@ -159,6 +152,8 @@ func (m *Manager) ApplyServer(server model.ServerConfig) ([]string, error) {
 			if _, exists := targets[id]; !exists {
 				current.mu.Lock()
 				if current.state == StateStopped {
+					current.managed = false
+					current.removed = true
 					current.mu.Unlock()
 					delete(m.instances, id)
 				} else {
@@ -172,25 +167,82 @@ func (m *Manager) ApplyServer(server model.ServerConfig) ([]string, error) {
 }
 
 func (m *Manager) RemoveServer(serverID string) error {
+	return m.RemoveServerWithCommit(serverID, nil)
+}
+
+// RemoveServerWithCommit keeps all instances registered until every stop and
+// the configuration removal have succeeded. Never hold the registry lock
+// while waiting for deployment, process exit or disk IO.
+func (m *Manager) RemoveServerWithCommit(serverID string, commit func() error) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	items := make([]*instance, 0)
 	for _, current := range m.instances {
 		current.mu.RLock()
 		belongs := current.cfg.ServerID == serverID
-		state := current.state
-		deploymentLocked := current.deploymentLocked
-		current.mu.RUnlock()
-		if belongs && (!state.Inactive() || deploymentLocked) {
-			return apperr.New("INSTANCE_BUSY", "服务器仍有实例在运行或部署中")
-		}
-	}
-	for id, current := range m.instances {
-		current.mu.RLock()
-		belongs := current.cfg.ServerID == serverID
+		deleting := current.deleting
 		current.mu.RUnlock()
 		if belongs {
-			delete(m.instances, id)
+			if deleting {
+				m.mu.Unlock()
+				return apperr.New("INSTANCE_BUSY", "服务器组正在删除")
+			}
+			items = append(items, current)
 		}
+	}
+	for _, current := range items {
+		current.mu.Lock()
+		current.deleting = true
+		current.mu.Unlock()
+	}
+	m.mu.Unlock()
+	defer func() {
+		for _, current := range items {
+			current.mu.Lock()
+			current.deleting = false
+			current.mu.Unlock()
+		}
+		unlockOperations(items)
+	}()
+
+	results := make(chan error, len(items))
+	for _, current := range items {
+		go func(current *instance) {
+			for {
+				current.op.Lock()
+				current.mu.RLock()
+				done := current.deploymentDone
+				current.mu.RUnlock()
+				if done == nil {
+					break
+				}
+				current.op.Unlock()
+				<-done
+			}
+			results <- m.stopLocked(current)
+		}(current)
+	}
+	var failed error
+	for range items {
+		if err := <-results; err != nil && failed == nil {
+			failed = err
+		}
+	}
+	if failed != nil {
+		return failed
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, current := range items {
+		current.mu.Lock()
+		current.managed = false
+		current.removed = true
+		delete(m.instances, current.cfg.InstanceID)
+		current.mu.Unlock()
 	}
 	return nil
 }

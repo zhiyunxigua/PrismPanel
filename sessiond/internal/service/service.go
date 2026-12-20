@@ -14,17 +14,19 @@ import (
 	"PrismPanel-daemon/sessionproto"
 	"PrismPanel-sessiond/internal/config"
 	"PrismPanel-sessiond/internal/host"
+	"PrismPanel-sessiond/internal/procutil"
 )
 
 type Service struct {
-	cfg      config.Config
-	mu       sync.Mutex
-	sessions map[string]*host.SessionHost
-	listener net.Listener
+	cfg        config.Config
+	mu         sync.Mutex
+	sessions   map[string]*host.SessionHost
+	unresolved map[string]sessionproto.State
+	listener   net.Listener
 }
 
 func New(cfg config.Config) *Service {
-	return &Service{cfg: cfg, sessions: map[string]*host.SessionHost{}}
+	return &Service{cfg: cfg, sessions: map[string]*host.SessionHost{}, unresolved: make(map[string]sessionproto.State)}
 }
 
 func (s *Service) ListenAndServe() error {
@@ -60,11 +62,16 @@ func (s *Service) List() []sessionproto.State {
 	for _, item := range s.sessions {
 		items = append(items, item.State())
 	}
+	for _, state := range s.unresolved {
+		state.Socket = ""
+		items = append(items, state)
+	}
 	return items
 }
 
 func (s *Service) restore() {
-	entries, err := os.ReadDir(s.cfg.StateDir)
+	dir := sessionproto.SessionDir(s.cfg.StateDir)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
@@ -73,7 +80,7 @@ func (s *Service) restore() {
 		if entry.IsDir() || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		statePath := filepath.Join(s.cfg.StateDir, name)
+		statePath := filepath.Join(dir, name)
 		state, err := sessionproto.ReadState(statePath)
 		if err != nil || state.InstanceID == "" {
 			continue
@@ -81,7 +88,11 @@ func (s *Service) restore() {
 		item, err := host.AttachExisting(state, statePath, time.Duration(s.cfg.OrphanTimeoutSeconds)*time.Second)
 		if err != nil {
 			slog.Warn("skip stale session", "instance", state.InstanceID, "error", err)
-			sessionproto.RemoveState(statePath)
+			if errors.Is(err, host.ErrStaleProcess) || !procutil.PidAlive(state.PID) {
+				sessionproto.RemoveState(statePath)
+			} else {
+				s.unresolved[state.InstanceID] = state
+			}
 			continue
 		}
 		s.mu.Lock()
@@ -124,7 +135,7 @@ func (s *Service) serve(conn net.Conn) {
 			state, err := s.start(frame)
 			_ = writeResult(conn, frame.RequestID, state, err)
 		case sessionproto.TypeSessionStop, sessionproto.TypeSessionKill:
-			err := s.signal(frame.Instance, frame.Type == sessionproto.TypeSessionKill, frame.Content)
+			err := s.signal(frame.Instance, frame.Session, frame.Type == sessionproto.TypeSessionKill, frame.Content)
 			_ = writeResult(conn, frame.RequestID, sessionproto.State{InstanceID: frame.Instance}, err)
 		case sessionproto.TypePing:
 			_ = sessionproto.WriteFrame(conn, sessionproto.Frame{Type: sessionproto.TypePong, RequestID: frame.RequestID})
@@ -134,30 +145,56 @@ func (s *Service) serve(conn net.Conn) {
 	}
 }
 
+// A live process whose socket could not be restored must not be treated
+// as an empty slot. Retry when daemon inspects it or requests a start.
+func (s *Service) retryRestoreLocked(id string) error {
+	state, ok := s.unresolved[id]
+	if !ok {
+		return nil
+	}
+	path := sessionproto.StatePath(s.cfg.StateDir, id)
+	item, err := host.AttachExisting(state, path, time.Duration(s.cfg.OrphanTimeoutSeconds)*time.Second)
+	if err != nil {
+		if !errors.Is(err, host.ErrStaleProcess) && procutil.PidAlive(state.PID) {
+			return err
+		}
+		sessionproto.RemoveState(path)
+	} else {
+		s.sessions[id] = item
+		go s.watch(id, item)
+	}
+	delete(s.unresolved, id)
+	return nil
+}
+
 func (s *Service) start(frame sessionproto.Frame) (sessionproto.State, error) {
 	if frame.Instance == "" || frame.Workdir == "" || frame.Command == "" {
 		return sessionproto.State{}, errors.New("instance, workdir and command are required")
 	}
 	s.mu.Lock()
-	if existing, ok := s.sessions[frame.Instance]; ok {
-		state := existing.State()
-		s.mu.Unlock()
-		return state, nil
+	defer s.mu.Unlock()
+	if err := s.retryRestoreLocked(frame.Instance); err != nil {
+		return sessionproto.State{}, err
 	}
-	s.mu.Unlock()
+	if existing, ok := s.sessions[frame.Instance]; ok {
+		select {
+		case <-existing.Done():
+			delete(s.sessions, frame.Instance)
+		default:
+			return existing.State(), nil
+		}
+	}
 	orphan := time.Duration(s.cfg.OrphanTimeoutSeconds) * time.Second
 	if frame.OrphanTimeoutSec > 0 {
 		orphan = time.Duration(frame.OrphanTimeoutSec) * time.Second
 	}
 	socket := sessionproto.SocketPath(s.cfg.StateDir, frame.Instance)
 	statePath := sessionproto.StatePath(s.cfg.StateDir, frame.Instance)
-	item, err := host.Start(frame.Instance, frame.Workdir, frame.Command, socket, statePath, frame.PluginToken, frame.Env, orphan)
+	item, err := host.Start(frame.Instance, frame.Workdir, frame.Command, socket, statePath, frame.PluginToken, frame.Env, orphan, frame.StopCommand, time.Duration(frame.StopTimeoutSec)*time.Second)
 	if err != nil {
 		return sessionproto.State{}, err
 	}
-	s.mu.Lock()
 	s.sessions[frame.Instance] = item
-	s.mu.Unlock()
 	go s.watch(frame.Instance, item)
 	return item.State(), nil
 }
@@ -165,19 +202,32 @@ func (s *Service) start(frame sessionproto.Frame) (sessionproto.State, error) {
 func (s *Service) inspect(instanceID string) (sessionproto.State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.retryRestoreLocked(instanceID); err != nil {
+		return sessionproto.State{}, err
+	}
 	item, ok := s.sessions[instanceID]
 	if !ok {
 		return sessionproto.State{}, errors.New("session not found")
 	}
-	return item.State(), nil
+	state := item.State()
+	select {
+	case <-item.Done():
+		delete(s.sessions, instanceID)
+		return sessionproto.State{}, errors.New("session not found")
+	default:
+		return state, nil
+	}
 }
 
-func (s *Service) signal(instanceID string, kill bool, content string) error {
+func (s *Service) signal(instanceID, sessionID string, kill bool, content string) error {
 	s.mu.Lock()
 	item, ok := s.sessions[instanceID]
 	s.mu.Unlock()
 	if !ok {
 		return errors.New("session not found")
+	}
+	if sessionID != "" && item.State().SessionID != sessionID {
+		return errors.New("session changed")
 	}
 	if kill {
 		item.Signal("kill")
@@ -192,7 +242,9 @@ func (s *Service) signal(instanceID string, kill bool, content string) error {
 func (s *Service) watch(instanceID string, item *host.SessionHost) {
 	<-item.Done()
 	s.mu.Lock()
-	delete(s.sessions, instanceID)
+	if s.sessions[instanceID] == item {
+		delete(s.sessions, instanceID)
+	}
 	s.mu.Unlock()
 }
 

@@ -26,7 +26,7 @@ export async function ensureSession() {
         await refreshFeatures();
       }
     } catch (error) {
-      const unauthenticated = error instanceof ApiError && error.status === 401;
+      const unauthenticated = error instanceof ApiError && (error.status === 401 || error.code === "UNAUTHENTICATED");
       if (!unauthenticated && (!isWinApp() || !runtimeConfig.configured)) throw error;
       sessionState.user = null;
     }

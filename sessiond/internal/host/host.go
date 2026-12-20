@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -15,6 +16,7 @@ import (
 
 	"PrismPanel-daemon/sessionproto"
 	"PrismPanel-sessiond/internal/procutil"
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 type SessionHost struct {
@@ -24,6 +26,7 @@ type SessionHost struct {
 	token       string
 	pluginToken string
 	pid         int
+	processBorn int64
 	startedAt   time.Time
 	stdin       io.WriteCloser
 	sequence    uint64
@@ -33,7 +36,9 @@ type SessionHost struct {
 	clients     int
 	lastSeen    time.Time
 	activityCh  chan struct{}
-	orphanCh    chan struct{}
+	listener    net.Listener
+	stopCommand string
+	stopTimeout time.Duration
 	exited      bool
 	exitCode    int
 	exitErr     string
@@ -43,7 +48,18 @@ type SessionHost struct {
 	socket      string
 }
 
-func Start(instanceID, workdir, command, socket, statePath, pluginToken string, env map[string]string, orphanTimeout time.Duration) (*SessionHost, error) {
+// Session state survives service restarts, while the OS may recycle a PID.
+func processBirth(pid int) (int64, error) {
+	p, err := process.NewProcess(int32(pid))
+	if err != nil {
+		return 0, err
+	}
+	return p.CreateTime()
+}
+
+var ErrStaleProcess = errors.New("stored session refers to a different process")
+
+func Start(instanceID, workdir, command, socket, statePath, pluginToken string, env map[string]string, orphanTimeout time.Duration, stopCommand string, stopTimeout time.Duration) (*SessionHost, error) {
 	sessionID, err := randomID()
 	if err != nil {
 		return nil, err
@@ -71,21 +87,31 @@ func Start(instanceID, workdir, command, socket, statePath, pluginToken string, 
 		return nil, err
 	}
 	state := sessionproto.FreshState(instanceID, sessionID, socket, token, pluginToken, cmd.Process.Pid)
+	state.ProcessBorn, _ = processBirth(state.PID)
+	state.StopTimeout = int(stopTimeout / time.Second)
 	if err := sessionproto.WriteState(statePath, state); err != nil {
 		_ = procutil.KillProcessTreeByPID(cmd.Process.Pid)
+		_ = cmd.Wait()
 		return nil, err
 	}
 	listener, err := sessionproto.Listen(socket)
 	if err != nil {
 		_ = procutil.KillProcessTreeByPID(cmd.Process.Pid)
+		_ = cmd.Wait()
 		sessionproto.RemoveState(statePath)
 		return nil, err
 	}
 	host := newHost(state, stdin, statePath)
+	if stopCommand != "" {
+		host.stopCommand = stopCommand
+	}
+	if stopTimeout > 0 {
+		host.stopTimeout = stopTimeout
+	}
+	startHost(host, listener, orphanTimeout)
 	go host.scan("stdout", stdout)
 	go host.scan("stderr", stderr)
 	go func() { host.Finish(cmd.Wait()) }()
-	startHost(host, listener, orphanTimeout)
 	return host, nil
 }
 
@@ -93,6 +119,22 @@ func AttachExisting(state sessionproto.State, statePath string, orphanTimeout ti
 	if state.PID <= 0 || !procutil.PidAlive(state.PID) {
 		return nil, errors.New("existing session process is not running")
 	}
+	birth, err := processBirth(state.PID)
+	if err != nil || birth <= 0 {
+		return nil, errors.New("cannot verify process start time")
+	}
+	if state.ProcessBorn != 0 {
+		if birth != state.ProcessBorn {
+			return nil, ErrStaleProcess
+		}
+	} else {
+		// Legacy files recorded the wall clock immediately after cmd.Start.
+		delta := state.StartedAt.Sub(time.UnixMilli(birth))
+		if delta < -2*time.Second || delta > 5*time.Second {
+			return nil, ErrStaleProcess
+		}
+	}
+	state.ProcessBorn = birth
 	if state.Socket == "" {
 		return nil, errors.New("existing session socket is empty")
 	}
@@ -101,10 +143,13 @@ func AttachExisting(state sessionproto.State, statePath string, orphanTimeout ti
 		return nil, err
 	}
 	host := newHost(state, nil, statePath)
+	if state.StopTimeout > 0 {
+		host.stopTimeout = time.Duration(state.StopTimeout) * time.Second
+	}
+	startHost(host, listener, orphanTimeout)
 	go func() {
 		host.Finish(procutil.WaitPID(state.PID))
 	}()
-	startHost(host, listener, orphanTimeout)
 	return host, nil
 }
 
@@ -115,12 +160,14 @@ func newHost(state sessionproto.State, stdin io.WriteCloser, statePath string) *
 		token:       state.Token,
 		pluginToken: state.PluginToken,
 		pid:         state.PID,
+		processBorn: state.ProcessBorn,
 		startedAt:   state.StartedAt,
 		stdin:       stdin,
 		subs:        make(map[int]chan sessionproto.Frame),
 		lastSeen:    time.Now(),
 		activityCh:  make(chan struct{}, 1),
-		orphanCh:    make(chan struct{}, 1),
+		stopCommand: "stop",
+		stopTimeout: 60 * time.Second,
 		done:        make(chan struct{}),
 		statePath:   statePath,
 		socket:      state.Socket,
@@ -128,18 +175,9 @@ func newHost(state sessionproto.State, stdin io.WriteCloser, statePath string) *
 }
 
 func startHost(host *SessionHost, listener net.Listener, orphanTimeout time.Duration) {
+	host.listener = listener
 	go host.serveListener(listener)
 	go host.watchOrphan(time.NewTimer(orphanTimeout), orphanTimeout)
-	go func() {
-		select {
-		case <-host.done:
-		case <-host.orphanCh:
-			_ = procutil.KillProcessTreeByPID(host.pid)
-			<-host.done
-		}
-		_ = listener.Close()
-		sessionproto.CleanupSocket(host.socket)
-	}()
 }
 
 func (h *SessionHost) State() sessionproto.State {
@@ -151,16 +189,46 @@ func (h *SessionHost) State() sessionproto.State {
 func (h *SessionHost) Done() <-chan struct{} { return h.done }
 
 func (h *SessionHost) Signal(name string) {
-	_ = name
-	_ = procutil.KillProcessTreeByPID(h.pid)
+	h.mu.Lock()
+	exited := h.exited
+	h.mu.Unlock()
+	if exited {
+		return
+	}
+	if h.stdin == nil {
+		birth, err := processBirth(h.pid)
+		if err != nil || birth != h.processBorn {
+			return
+		}
+	}
+	if name == "stop" {
+		if h.stdin == nil {
+			_ = procutil.Terminate(h.pid)
+		} else {
+			_ = h.WriteStdin(h.stopCommand + "\n")
+		}
+		return
+	}
+	if name == "kill" {
+		_ = procutil.KillProcessTreeByPID(h.pid)
+	}
 }
 
 func (h *SessionHost) WriteStdin(content string) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.exited || h.stdin == nil {
+	exited := h.exited
+	h.mu.Unlock()
+	if exited {
 		return errors.New("session process is not running")
 	}
+	if h.stdin == nil {
+		if content == h.stopCommand+"\n" {
+			h.Signal("stop")
+			return nil
+		}
+		return errors.New("standard input unavailable after process recovery")
+	}
+	// A blocked process pipe must not prevent exit or timeout handling.
 	_, err := io.WriteString(h.stdin, content)
 	return err
 }
@@ -191,7 +259,7 @@ func (h *SessionHost) Serve(conn net.Conn) {
 		return
 	}
 	h.mu.Lock()
-	ready := sessionproto.Frame{Type: sessionproto.TypeHello, Instance: h.instanceID, Session: h.sessionID, PID: h.pid, Sequence: h.sequence, StartedAt: h.startedAt, Socket: h.socket, Token: h.token, PluginToken: h.pluginToken}
+	ready := sessionproto.Frame{Type: sessionproto.TypeHello, InputUnavailable: h.stdin == nil, Instance: h.instanceID, Session: h.sessionID, PID: h.pid, Sequence: h.sequence, StartedAt: h.startedAt, Socket: h.socket, Token: h.token, PluginToken: h.pluginToken}
 	h.mu.Unlock()
 	if err := sessionproto.WriteFrame(conn, ready); err != nil {
 		return
@@ -199,7 +267,9 @@ func (h *SessionHost) Serve(conn net.Conn) {
 	h.addClient()
 	defer h.removeClient()
 	output, cancel := h.subscribe(hello.After)
-	defer cancel()
+	defer func() { cancel() }()
+	closed := make(chan struct{})
+	defer close(closed)
 	read := make(chan struct {
 		frame sessionproto.Frame
 		err   error
@@ -207,10 +277,14 @@ func (h *SessionHost) Serve(conn net.Conn) {
 	go func() {
 		for {
 			frame, err := sessionproto.ReadFrame(reader)
-			read <- struct {
+			select {
+			case read <- struct {
 				frame sessionproto.Frame
 				err   error
-			}{frame, err}
+			}{frame, err}:
+			case <-closed:
+				return
+			}
 			if err != nil {
 				return
 			}
@@ -249,15 +323,38 @@ func (h *SessionHost) Serve(conn net.Conn) {
 }
 
 func (h *SessionHost) scan(stream string, reader io.Reader) {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		h.publishBytes(stream, append([]byte(nil), scanner.Bytes()...))
-	}
-	if err := scanner.Err(); err != nil {
-		h.publish("system", fmt.Sprintf("%s reader stopped: %v", stream, err))
+	const limit = 1024 * 1024
+	in := bufio.NewReaderSize(reader, 64*1024)
+	var line []byte
+	truncated := false
+	for {
+		part, err := in.ReadSlice('\n')
+		if len(part) > limit-len(line) {
+			part = part[:limit-len(line)]
+			truncated = true
+		}
+		line = append(line, part...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if len(line) > 0 {
+			h.publishBytes(stream, bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r")))
+			if truncated {
+				h.publish("system", stream+" line truncated at 1 MiB")
+			}
+		}
+		line = line[:0]
+		truncated = false
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				h.publish("system", fmt.Sprintf("%s reader stopped: %v", stream, err))
+			}
+			return
+		}
 	}
 }
+
+const replayLimit = 256
 
 func (h *SessionHost) publish(stream, content string) {
 	h.publishBytes(stream, []byte(content))
@@ -269,16 +366,20 @@ func (h *SessionHost) publishBytes(stream string, content []byte) {
 	h.sequence++
 	frame := sessionproto.Frame{Type: streamType(stream), Instance: h.instanceID, Session: h.sessionID, PID: h.pid, Sequence: h.sequence, Stream: stream, ContentBytes: append([]byte(nil), content...)}
 	h.lines = append(h.lines, frame)
-	if len(h.lines) > 256 {
-		h.lines = append([]sessionproto.Frame(nil), h.lines[len(h.lines)-256:]...)
+	if len(h.lines) > replayLimit {
+		h.lines[0] = sessionproto.Frame{}
+		h.lines = h.lines[1:]
 	}
-	for id, subscriber := range h.subs {
-		select {
-		case subscriber <- frame:
-		default:
-			delete(h.subs, id)
-			close(subscriber)
+	for _, subscriber := range h.subs {
+		// Drop stale log output for a slow reader, never its control connection.
+		// One channel slot is always reserved for the terminal frame.
+		if len(subscriber) >= cap(subscriber)-1 {
+			select {
+			case <-subscriber:
+			default:
+			}
 		}
+		subscriber <- frame
 	}
 }
 
@@ -287,7 +388,7 @@ func (h *SessionHost) subscribe(after uint64) (<-chan sessionproto.Frame, func()
 	defer h.mu.Unlock()
 	h.nextSub++
 	id := h.nextSub
-	channel := make(chan sessionproto.Frame, 256)
+	channel := make(chan sessionproto.Frame, replayLimit*2+1)
 	for _, line := range h.lines {
 		if line.Sequence > after {
 			channel <- line
@@ -295,6 +396,8 @@ func (h *SessionHost) subscribe(after uint64) (<-chan sessionproto.Frame, func()
 	}
 	if h.exited {
 		channel <- h.exitFrameLocked()
+		close(channel)
+		return channel, func() {}
 	}
 	h.subs[id] = channel
 	return channel, func() {
@@ -320,12 +423,17 @@ func (h *SessionHost) Finish(err error) {
 				h.exitCode = 1
 			}
 		}
+		// Complete cleanup before making the exit observable. A new session
+		// can immediately reuse the same socket and state file.
+		if h.listener != nil {
+			_ = h.listener.Close()
+			sessionproto.CleanupSocket(h.socket)
+		}
+		sessionproto.RemoveState(h.statePath)
+		close(h.done)
 		frame := h.exitFrameLocked()
 		for id, subscriber := range h.subs {
-			select {
-			case subscriber <- frame:
-			default:
-			}
+			subscriber <- frame
 			delete(h.subs, id)
 			close(subscriber)
 		}
@@ -333,8 +441,6 @@ func (h *SessionHost) Finish(err error) {
 			_ = h.stdin.Close()
 		}
 		h.mu.Unlock()
-		sessionproto.RemoveState(h.statePath)
-		close(h.done)
 	})
 }
 
@@ -445,9 +551,26 @@ func (h *SessionHost) watchOrphan(timer *time.Timer, timeout time.Duration) {
 				timer.Reset(remaining)
 				continue
 			}
+			h.mu.Lock()
+			reattached := h.clients > 0 || time.Since(h.lastSeen) < timeout
+			h.mu.Unlock()
+			if reattached {
+				timer.Reset(timeout)
+				continue
+			}
+			go h.Signal("stop")
+			timer.Reset(h.stopTimeout)
 			select {
-			case h.orphanCh <- struct{}{}:
-			default:
+			case <-h.done:
+			case <-timer.C:
+				h.mu.Lock()
+				unclaimed := h.clients == 0 && time.Since(h.lastSeen) >= timeout
+				h.mu.Unlock()
+				if unclaimed {
+					h.Signal("kill")
+				}
+				timer.Reset(timeout)
+				continue
 			}
 			return
 		}

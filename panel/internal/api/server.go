@@ -98,10 +98,22 @@ func NewServer(
 		// proxy backends periodically; stopped lobbies must leave the join list.
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
+		for now := range ticker.C {
+			server.pruneFileSyncs(now)
 			server.reconcileAllProxies(context.Background())
 		}
 	}()
+	server.http = &http.Server{
+		Addr:                         net.JoinHostPort(cfg.Server.Listen, fmt.Sprintf("%d", cfg.Server.Port)),
+		Handler:                      server.routes(),
+		DisableGeneralOptionsHandler: true,
+		ReadHeaderTimeout:            10 * time.Second,
+		IdleTimeout:                  75 * time.Second,
+	}
+	return server
+}
+
+func (server *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/auth/status", server.handleAuthStatus)
 	mux.HandleFunc("/api/v1/auth/login", server.handleLogin)
@@ -157,9 +169,9 @@ func NewServer(
 	mux.HandleFunc("/api/v1/player-bindings", server.requireAuth(server.handlePlayerBindings))
 	mux.HandleFunc("/api/v1/operators", server.requireSuperAdmin(server.handleOperators))
 	mux.HandleFunc("/api/v1/operators/", server.requireSuperAdmin(server.handleOperator))
-	mux.HandleFunc("/api/v1/winapp/update", server.handleWinAppUpdate)
+	mux.HandleFunc("/api/v1/winapp/update", server.requireAuth(server.handleWinAppUpdate))
 	mux.HandleFunc("/api/v1/winapp/releases", server.requireSuperAdmin(server.handleWinAppReleases))
-	mux.HandleFunc("/api/v1/winapp/releases/", server.handleWinAppReleaseDownload)
+	mux.HandleFunc("/api/v1/winapp/releases/", server.requireAuth(server.handleWinAppReleaseDownload))
 	mux.HandleFunc("/api/v1/firewall/nodes", server.requireAuth(server.handleFirewall))
 	mux.HandleFunc("/api/v1/firewall/nodes/", server.requireAuth(server.handleFirewall))
 	mux.HandleFunc("/api/v1/resource-packs/settings", server.requireAuth(server.handleResourcePacks))
@@ -171,19 +183,8 @@ func NewServer(
 	mux.HandleFunc("/api/v1/file-syncs", server.requireAuth(server.handleFileSyncs))
 	mux.HandleFunc("/api/v1/file-syncs/", server.requireAuth(server.handleFileSync))
 	mux.HandleFunc("/api/v1/ws/console", server.requireAuth(server.handleConsoleProxy))
-	mux.Handle("/", frontendHandler(cfg.Frontend.Directory))
-	server.http = &http.Server{
-		Addr: net.JoinHostPort(cfg.Server.Listen, fmt.Sprintf("%d", cfg.Server.Port)),
-		Handler: server.withRequestID(server.checkOrigin(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-			writer.Header().Set("X-Content-Type-Options", "nosniff")
-			writer.Header().Set("Referrer-Policy", "same-origin")
-			writer.Header().Set("X-Frame-Options", "DENY")
-			mux.ServeHTTP(writer, request)
-		}))),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       75 * time.Second,
-	}
-	return server
+	mux.Handle("/", frontendHandler(server.config.Frontend.Directory))
+	return server.withRequestID(server.accessGate(server.checkOrigin(mux)))
 }
 
 func (s *Server) ListenAndServe() error {
@@ -200,14 +201,21 @@ func (s *Server) handleHealth(writer http.ResponseWriter, _ *http.Request) {
 
 func frontendHandler(directory string) http.Handler {
 	if info, err := os.Stat(directory); err != nil || !info.IsDir() {
-		return http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-			http.Error(writer, "frontend directory is unavailable", http.StatusNotFound)
-		})
+		return http.NotFoundHandler()
 	}
 	root := filepath.Clean(directory)
 	files := http.FileServer(http.Dir(root))
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if strings.HasPrefix(request.URL.Path, "/api/") {
+		if request.URL.Path == "/" || request.URL.Path == "/index.html" {
+			// FileServer redirects /index.html to ./ by default. Serve the same
+			// entry document for both explicit login paths.
+			entry := request.Clone(request.Context())
+			entry.URL.Path = "/"
+			entry.URL.RawPath = ""
+			http.ServeFile(writer, entry, filepath.Join(root, "index.html"))
+			return
+		}
+		if !strings.HasPrefix(request.URL.Path, "/assets/") {
 			http.NotFound(writer, request)
 			return
 		}
@@ -217,7 +225,7 @@ func frontendHandler(directory string) http.Handler {
 			files.ServeHTTP(writer, request)
 			return
 		}
-		http.ServeFile(writer, request, filepath.Join(root, "index.html"))
+		http.NotFound(writer, request)
 	})
 }
 

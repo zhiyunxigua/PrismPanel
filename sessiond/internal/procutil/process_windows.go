@@ -22,6 +22,13 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.CreationFlags |= createNewProcessGroup
 }
 
+func Terminate(pid int) error {
+	if pid <= 0 {
+		return syscall.EINVAL
+	}
+	return exec.Command("taskkill", "/PID", strconv.Itoa(pid)).Run()
+}
+
 func killProcessTreeByPID(pid int) error {
 	if pid <= 0 {
 		return nil

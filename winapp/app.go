@@ -107,7 +107,7 @@ func (a *App) CheckWinAppUpdate() (updater.Status, error) {
 	}
 	ctx, cancel := a.operationContext(20 * time.Second)
 	defer cancel()
-	return updater.Check(ctx, runtime.PanelURL, appVersion)
+	return updater.Check(ctx, runtime.APIBaseURL, runtime.ProxySession, appVersion)
 }
 
 func (a *App) InstallWinAppUpdate(version string) error {
@@ -119,7 +119,7 @@ func (a *App) InstallWinAppUpdate(version string) error {
 		return errors.New("尚未配置 Panel 地址")
 	}
 	checkContext, checkCancel := a.operationContext(20 * time.Second)
-	status, err := updater.Check(checkContext, runtime.PanelURL, appVersion)
+	status, err := updater.Check(checkContext, runtime.APIBaseURL, runtime.ProxySession, appVersion)
 	checkCancel()
 	if err != nil {
 		return err
@@ -128,7 +128,7 @@ func (a *App) InstallWinAppUpdate(version string) error {
 		return errors.New("指定的 WinApp 更新已不可用，请重新检查")
 	}
 	downloadContext, downloadCancel := a.operationContext(15 * time.Minute)
-	downloaded, err := updater.Download(downloadContext, runtime.PanelURL, *status.Latest)
+	downloaded, err := updater.Download(downloadContext, runtime.APIBaseURL, runtime.ProxySession, *status.Latest)
 	downloadCancel()
 	if err != nil {
 		return err

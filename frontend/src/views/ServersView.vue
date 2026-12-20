@@ -58,6 +58,7 @@ const stateLabels = {
   starting: "启动中",
   running: "运行中",
   stopping: "停止中",
+  recovering: "恢复连接中",
   deploying: "部署中",
   failed: "异常",
   mixed: "状态混合",

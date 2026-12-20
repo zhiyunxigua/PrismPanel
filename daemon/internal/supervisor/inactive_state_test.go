@@ -49,7 +49,7 @@ func TestRemoveServerAllowsFailedInstance(t *testing.T) {
 	}
 }
 
-func TestRemoveServerRejectsRunningInstance(t *testing.T) {
+func TestRemoveServerKeepsUnverifiedRunningInstance(t *testing.T) {
 	manager := newInactiveTestManager(t, standaloneTestServer(t.TempDir()))
 	current, err := manager.lookup("test")
 	if err != nil {

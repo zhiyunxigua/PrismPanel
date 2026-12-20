@@ -5,7 +5,7 @@ import { Activity, AlertTriangle, Boxes, RefreshCw, Server, ShieldAlert } from "
 import { ElMessage } from "element-plus";
 import { request } from "../api";
 import { hasPermission } from "../session";
-import { auditActionLabel, clientLabels } from "../audit";
+import { auditActionLabel, clientLabels, criticalAlerts } from "../audit";
 
 const router = useRouter();
 const loading = ref(false);
@@ -17,7 +17,11 @@ const statusLabels = { CONNECTING: "连接中", ONLINE: "在线", DEGRADED: "能
 async function refresh(silent = false) {
   if (!silent) loading.value = true;
   try {
-    dashboard.value = await request("/api/v1/dashboard");
+    const data = await request("/api/v1/dashboard");
+    const pending = criticalAlerts(data.alerts, data.summary.active_alerts);
+    data.alerts = pending.items;
+    data.summary.active_alerts = pending.total;
+    dashboard.value = data;
   } catch (error) {
     if (!silent) ElMessage.error(error.message);
   } finally {
@@ -84,7 +88,7 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer));
       <article class="summary-item"><div class="summary-icon players"><Activity :size="19" /></div><div><span>在线玩家</span><strong>{{ dashboard.summary.online_players ?? 0 }}</strong></div></article>
       <article class="summary-item"><div class="summary-icon nodes"><Server :size="19" /></div><div><span>在线节点</span><strong>{{ dashboard.summary.online_nodes ?? 0 }}</strong></div></article>
       <article class="summary-item"><div class="summary-icon instances"><Boxes :size="19" /></div><div><span>运行实例</span><strong>{{ dashboard.summary.running_instances ?? 0 }}</strong></div></article>
-      <article class="summary-item"><div class="summary-icon alerts"><AlertTriangle :size="19" /></div><div><span>当前告警</span><strong>{{ dashboard.summary.active_alerts ?? 0 }}</strong></div></article>
+      <article class="summary-item"><div class="summary-icon alerts"><AlertTriangle :size="19" /></div><div><span>严重告警</span><strong>{{ dashboard.summary.active_alerts ?? 0 }}</strong></div></article>
     </section>
 
     <section class="overview-nodes" v-loading="loading">
@@ -105,10 +109,10 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer));
       <div v-if="!loading && !dashboard.nodes.length" class="empty-state"><Server :size="26" /><strong>暂无可查看的节点</strong></div>
     </section>
 
-    <section v-if="dashboard.alerts?.length" class="alert-banner" aria-label="安全告警">
+    <section v-if="dashboard.alerts?.length" class="alert-banner" aria-label="严重告警">
       <div class="alert-banner-head">
         <ShieldAlert :size="18" />
-        <strong>安全告警</strong>
+        <strong>严重告警</strong>
         <span>{{ dashboard.summary.active_alerts }} 条待处理（近 7 天）</span>
       </div>
       <ul class="alert-list">
@@ -124,16 +128,14 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer));
             <small v-if="alert.resource_name">资源：{{ alert.resource_name }}</small>
           </div>
           <div class="alert-side">
-            <el-tag :type="alert.severity === 'critical' ? 'danger' : 'warning'" effect="plain" size="small">
-              {{ alert.severity === "critical" ? "严重" : "高风险" }}
-            </el-tag>
+            <el-tag type="danger" effect="plain" size="small">严重</el-tag>
             <span v-if="alert.occurrence_count > 1" class="alert-count">×{{ alert.occurrence_count }}</span>
             <el-button v-if="canAck" size="small" text @click.stop="acknowledge(alert)">确认</el-button>
           </div>
         </li>
       </ul>
       <p v-if="dashboard.summary.active_alerts > dashboard.alerts.length" class="alert-more">
-        仅有权限查看最近 5 条，其余 {{ dashboard.summary.active_alerts - dashboard.alerts.length }} 条请点击顶部「用户日志」查看。
+        总览仅展示最近 5 条，另有 {{ dashboard.summary.active_alerts - dashboard.alerts.length }} 条待确认。点击顶部铃铛查看更多。
       </p>
     </section>
   </div>

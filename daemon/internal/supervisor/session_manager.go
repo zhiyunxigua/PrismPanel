@@ -11,6 +11,8 @@ import (
 	"PrismPanel-daemon/sessionproto"
 )
 
+var errNoSession = errors.New("session not found")
+
 func (m *Manager) sessionToken() (string, error) {
 	contents, err := os.ReadFile(m.config.SessionTokenFile())
 	if err != nil {
@@ -33,6 +35,7 @@ func (m *Manager) callSessionManager(frame sessionproto.Frame) (sessionproto.Fra
 		return sessionproto.Frame{}, fmt.Errorf("connect prism-sessiond: %w", err)
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	if err := sessionproto.WriteFrame(conn, sessionproto.Frame{Type: sessionproto.TypeHello, Token: token}); err != nil {
 		return sessionproto.Frame{}, err
 	}
@@ -55,6 +58,9 @@ func (m *Manager) callSessionManager(frame sessionproto.Frame) (sessionproto.Fra
 		return sessionproto.Frame{}, err
 	}
 	if reply.Type == sessionproto.TypeError || (reply.Success != nil && !*reply.Success) {
+		if frame.Type == sessionproto.TypeSessionInspect && reply.Error == errNoSession.Error() {
+			return sessionproto.Frame{}, errNoSession
+		}
 		if reply.Error == "" {
 			reply.Error = "session manager request failed"
 		}

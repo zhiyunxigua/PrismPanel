@@ -20,20 +20,26 @@ type sessionBinding struct {
 	sessionID   string
 	pluginToken string
 	created     bool
+	uncertain   bool
 }
 
 func (m *Manager) ensureSession(current *instance) (sessionBinding, error) {
 	current.mu.RLock()
 	cfg := current.cfg
 	current.mu.RUnlock()
+	existing, err := m.inspectSession(cfg.InstanceID)
+	if err == nil {
+		client, err := m.attachExistingSession(cfg.InstanceID, existing.Socket, existing.Token)
+		if err != nil {
+			return sessionBinding{uncertain: true}, err
+		}
+		return sessionBinding{client: client, sessionID: client.hello.Session, pluginToken: firstNonEmpty(client.hello.PluginToken, existing.PluginToken)}, nil
+	}
+	if !errors.Is(err, errNoSession) {
+		return sessionBinding{uncertain: true}, err
+	}
 	if err := prepareWorkspace(cfg); err != nil {
 		return sessionBinding{}, err
-	}
-	if existing, err := m.inspectSession(cfg.InstanceID); err == nil && existing.PID > 0 && existing.Socket != "" {
-		client, err := m.attachExistingSession(cfg.InstanceID, existing.Socket, existing.Token)
-		if err == nil {
-			return sessionBinding{client: client, sessionID: client.hello.Session, pluginToken: firstNonEmpty(client.hello.PluginToken, existing.PluginToken), created: false}, nil
-		}
 	}
 	pluginToken, err := randomPluginToken()
 	if err != nil {
@@ -41,7 +47,7 @@ func (m *Manager) ensureSession(current *instance) (sessionBinding, error) {
 	}
 	client, err := m.startSession(cfg, pluginToken)
 	if err != nil {
-		return sessionBinding{}, err
+		return sessionBinding{uncertain: true}, err
 	}
 	return sessionBinding{client: client, sessionID: client.hello.Session, pluginToken: firstNonEmpty(client.hello.PluginToken, pluginToken), created: true}, nil
 }
@@ -79,6 +85,8 @@ func (m *Manager) startSession(cfg model.InstanceConfig, pluginToken string) (*s
 		Command:          cfg.Process.StartCommand,
 		PluginToken:      pluginToken,
 		OrphanTimeoutSec: m.config.Process.SessionOrphanTimeoutSec,
+		StopCommand:      cfg.Process.StopCommand,
+		StopTimeoutSec:   cfg.Process.StopTimeoutSeconds,
 		Env: map[string]string{
 			"PRISM_DAEMON_WS":     m.pluginWebSocketURL(),
 			"PRISM_INSTANCE_ID":   cfg.InstanceID,
@@ -98,8 +106,9 @@ func (m *Manager) startSession(cfg model.InstanceConfig, pluginToken string) (*s
 	if err != nil {
 		return nil, err
 	}
-	if state.SessionID != "" {
-		client.hello.Session = state.SessionID
+	if state.SessionID != "" && client.hello.Session != state.SessionID {
+		client.close()
+		return nil, errors.New("started session changed during attach")
 	}
 	if state.PluginToken != "" {
 		client.hello.PluginToken = state.PluginToken
@@ -128,7 +137,7 @@ func (m *Manager) consumeSession(current *instance, client *sessionConn, encodin
 	for {
 		frame, err := sessionproto.ReadFrame(reader)
 		if err != nil {
-			client.markExit(err)
+			client.markDisconnected(err)
 			return
 		}
 		switch frame.Type {
@@ -189,7 +198,7 @@ func encodeConsoleInput(encoding, content string) (string, error) {
 }
 
 func sessionStartError(err error) error {
-	return apperr.Wrap("PROCESS_START_FAILED", "????????", err)
+	return apperr.Wrap("PROCESS_START_FAILED", "会话启动失败", err)
 }
 
 func stateFromSessionResult(frame sessionproto.Frame) sessionproto.State {

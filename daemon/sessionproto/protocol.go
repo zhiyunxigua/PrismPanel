@@ -53,6 +53,9 @@ type Frame struct {
 	Command          string            `json:"command,omitempty"`
 	PluginToken      string            `json:"plugin_token,omitempty"`
 	OrphanTimeoutSec int               `json:"orphan_timeout_seconds,omitempty"`
+	StopCommand      string            `json:"stop_command,omitempty"`
+	StopTimeoutSec   int               `json:"stop_timeout_seconds,omitempty"`
+	InputUnavailable bool              `json:"input_unavailable,omitempty"`
 	Sessions         []State           `json:"sessions,omitempty"`
 	Env              map[string]string `json:"env,omitempty"`
 }
@@ -60,6 +63,8 @@ type Frame struct {
 type State struct {
 	InstanceID  string    `json:"instance_id"`
 	SessionID   string    `json:"session_id"`
+	ProcessBorn int64     `json:"process_born_ms,omitempty"`
+	StopTimeout int       `json:"stop_timeout_seconds,omitempty"`
 	PID         int       `json:"pid"`
 	Socket      string    `json:"socket"`
 	Token       string    `json:"token,omitempty"`

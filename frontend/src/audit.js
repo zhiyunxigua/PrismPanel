@@ -84,6 +84,18 @@ export function auditActionLabel(action) {
   return auditActionLabels[action] || action;
 }
 
+export function alertLabel(row) {
+  if (!row.alert) return "";
+  return row.alert_severity === "critical" ? "严重" : "警告";
+}
+
+export function criticalAlerts(items, total) {
+  const rows = items ?? [];
+  const critical = rows.filter((row) => row.severity === "critical");
+  // A mixed page from an older server includes warnings in its total.
+  return { items: critical, total: critical.length === rows.length ? total ?? critical.length : critical.length };
+}
+
 export const riskLabels = { normal: "普通", high: "高风险", critical: "严重" };
 export const riskTypes = { normal: "info", high: "warning", critical: "danger" };
 export const authLabels = { password: "面板", api_key: "API KEY", anonymous: "匿名" };

@@ -20,7 +20,7 @@ func (m *Manager) Start(instanceID string) error {
 		return err
 	}
 	if !current.op.TryLock() {
-		return apperr.New("INSTANCE_BUSY", "瀹炰緥姝ｅ湪鎵ц鍏朵粬鎿嶄綔")
+		return apperr.New("INSTANCE_BUSY", "实例正在执行其他操作")
 	}
 	defer current.op.Unlock()
 	if err := deploymentLockError(current); err != nil {
@@ -31,9 +31,21 @@ func (m *Manager) Start(instanceID string) error {
 
 func (m *Manager) startLocked(current *instance) error {
 	if m.closing.Load() {
-		return apperr.New("INVALID_STATE", "瀹堟姢杩涚▼姝ｅ湪鍏抽棴")
+		return apperr.New("INVALID_STATE", "守护进程正在关闭")
+	}
+	current.mu.RLock()
+	recovering := current.state == StateRecovering
+	current.mu.RUnlock()
+	if recovering {
+		if err := m.recoverLocked(current); err != nil {
+			return apperr.Wrap("INSTANCE_BUSY", "尚未确认原进程状态", err)
+		}
 	}
 	current.mu.Lock()
+	if current.deleting || !current.managed {
+		current.mu.Unlock()
+		return apperr.New("INSTANCE_BUSY", "服务器组正在移除")
+	}
 	if current.state == StateRunning {
 		current.mu.Unlock()
 		return nil
@@ -63,7 +75,10 @@ func (m *Manager) startLocked(current *instance) error {
 	bound, err := m.ensureSession(current)
 	if err != nil {
 		m.markStartFailed(current, err)
-		return apperr.Wrap("PROCESS_START_FAILED", "瀹炰緥鍚姩鍑嗗澶辫触", err)
+		if bound.uncertain {
+			m.deferRecovery(current, err)
+		}
+		return apperr.Wrap("PROCESS_START_FAILED", "实例启动准备失败", err)
 	}
 	now := time.Now().UTC()
 	if bound.created {
@@ -71,6 +86,7 @@ func (m *Manager) startLocked(current *instance) error {
 	}
 	current.mu.Lock()
 	current.session = bound.client
+	current.pendingAutoStart = false
 	current.expectedExit = false
 	current.sessionID = bound.sessionID
 	current.pid = bound.client.hello.PID
@@ -134,9 +150,12 @@ func (m *Manager) waitSession(current *instance, client *sessionConn) {
 	}
 	expected := current.expectedExit
 	current.session = nil
-	current.pid = 0
-	current.runtimePort = nil
-	current.runtimeEncoding = ""
+	confirmed := client.exitConfirmed()
+	if confirmed {
+		current.pid = 0
+		current.runtimePort = nil
+		current.runtimeEncoding = ""
+	}
 	current.cpuPercent = nil
 	current.memoryBytes = nil
 	current.pluginTokenHash = [32]byte{}
@@ -147,7 +166,9 @@ func (m *Manager) waitSession(current *instance, client *sessionConn) {
 	current.pluginConnected = false
 	current.pluginReport = PluginReport{}
 	current.pluginCapabilities = nil
-	if expected {
+	if !confirmed {
+		m.scheduleRecoveryLocked(current, fmt.Errorf("控制连接中断，正在重新接管: %v", err))
+	} else if expected {
 		current.state = StateStopped
 		current.lastError = ""
 	} else {
@@ -158,10 +179,14 @@ func (m *Manager) waitSession(current *instance, client *sessionConn) {
 			current.lastError = "process exited unexpectedly"
 		}
 	}
-	shouldRestart := !expected && current.managed && current.cfg.Process.AutoRestart && m.allowAutoRestartLocked(current)
+	shouldRestart := confirmed && !expected && current.managed && !current.deleting && current.cfg.Process.AutoRestart && m.allowAutoRestartLocked(current)
 	current.mu.Unlock()
 	if pluginConnection != nil {
 		pluginConnection.Close()
+	}
+	if !confirmed {
+		m.publishState(current)
+		return
 	}
 	if err != nil {
 		current.addConsole("system", fmt.Sprintf("process exited: %v", err))
@@ -172,7 +197,17 @@ func (m *Manager) waitSession(current *instance, client *sessionConn) {
 	if shouldRestart {
 		instanceID := current.snapshot().InstanceID
 		time.AfterFunc(2*time.Second, func() {
-			if err := m.Start(instanceID); err != nil {
+			if !current.op.TryLock() {
+				return
+			}
+			defer current.op.Unlock()
+			current.mu.RLock()
+			restart := current.managed && !current.deleting && !current.deploymentLocked && current.state == StateFailed && current.sessionID == client.hello.Session && current.cfg.InstanceID == instanceID
+			current.mu.RUnlock()
+			if !restart {
+				return
+			}
+			if err := m.startLocked(current); err != nil {
 				current.addConsole("system", fmt.Sprintf("automatic restart failed: %v", err))
 			}
 		})
@@ -212,7 +247,7 @@ func (m *Manager) Stop(instanceID string) error {
 		return err
 	}
 	if !current.op.TryLock() {
-		return apperr.New("INSTANCE_BUSY", "瀹炰緥姝ｅ湪鎵ц鍏朵粬鎿嶄綔")
+		return apperr.New("INSTANCE_BUSY", "实例正在执行其他操作")
 	}
 	defer current.op.Unlock()
 	if err := deploymentLockError(current); err != nil {
@@ -222,41 +257,89 @@ func (m *Manager) Stop(instanceID string) error {
 }
 
 func (m *Manager) stopLocked(current *instance) error {
+	return m.stopProcessLocked(current, false)
+}
+
+// The transport closing is not proof of process exit. If it closes mid-stop,
+// reconcile with sessiond and retry on the replacement connection.
+func (m *Manager) stopProcessLocked(current *instance, force bool) error {
 	current.mu.Lock()
-	if current.session == nil {
-		current.state = StateStopped
-		current.lastError = ""
+	current.pendingAutoStart = false
+	current.expectedExit = true
+	timeout := time.Duration(current.cfg.Process.StopTimeoutSeconds) * time.Second
+	current.mu.Unlock()
+	deadline := time.Now().Add(timeout)
+	if force {
+		deadline = time.Now().Add(10 * time.Second)
+	}
+	for {
+		current.mu.Lock()
+		if current.session == nil && (current.state == StateRecovering || current.pid > 0) {
+			current.mu.Unlock()
+			if err := m.recoverLocked(current); err != nil {
+				m.deferRecovery(current, err)
+				return apperr.Wrap("PROCESS_STOP_FAILED", "无法核实游戏进程已退出，保留服务器配置", err)
+			}
+			current.mu.Lock()
+		}
+		client := current.session
+		if client == nil {
+			if !current.state.Inactive() || current.pid > 0 {
+				current.mu.Unlock()
+				return apperr.New("INSTANCE_BUSY", "无法确认游戏进程已停止")
+			}
+			current.state, current.lastError = StateStopped, ""
+			current.mu.Unlock()
+			m.publishState(current)
+			return nil
+		}
+		current.state, current.expectedExit = StateStopping, true
+		stopCommand, encoding := current.cfg.Process.StopCommand, current.runtimeEncoding
 		current.mu.Unlock()
 		m.publishState(current)
-		return nil
-	}
-	current.state = StateStopping
-	current.expectedExit = true
-	client := current.session
-	done := client.Done()
-	timeout := time.Duration(current.cfg.Process.StopTimeoutSeconds) * time.Second
-	stopCommand := current.cfg.Process.StopCommand
-	encoding := current.runtimeEncoding
-	current.mu.Unlock()
-	m.publishState(current)
 
-	if client != nil {
-		payload := stopCommand + "\n"
-		encoded, encodeErr := encodeConsoleInput(encoding, payload)
-		if encodeErr != nil {
-			current.addConsole("system", fmt.Sprintf("stop command failed: %v", encodeErr))
-		} else if err := client.writeStdin(encoded); err != nil {
-			current.addConsole("system", fmt.Sprintf("stop command failed: %v", err))
+		if force {
+			if !time.Now().Before(deadline) {
+				return apperr.New("PROCESS_STOP_FAILED", "等待游戏进程退出超时，保留服务器配置")
+			}
+			// Use the independent manager connection even when the process
+			// has stopped consuming stdin on the interactive connection.
+			_, err := m.callSessionManager(sessionproto.Frame{Type: sessionproto.TypeSessionKill, Instance: client.hello.Instance, Session: client.hello.Session})
+			if err != nil {
+				_ = client.signal("kill")
+			}
+		} else {
+			payload, err := encodeConsoleInput(encoding, stopCommand+"\n")
+			if client.hello.InputUnavailable {
+				err = client.signal("stop")
+			} else if err == nil {
+				err = client.writeStdin(payload)
+			}
+			if err != nil {
+				current.addConsole("system", fmt.Sprintf("stop command failed: %v", err))
+			}
 		}
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return nil
-	case <-timer.C:
-		current.addConsole("system", "stop timeout reached, killing process tree")
-		return m.forceKillAndWait(current, done)
+		timer := time.NewTimer(time.Until(deadline))
+		select {
+		case <-client.Done():
+			timer.Stop()
+			// The background waiter may not have updated the state yet.
+			// Finalization checks the connection identity and is idempotent.
+			m.waitSession(current, client)
+			if client.Detached() {
+				return apperr.New("PROCESS_STOP_FAILED", "控制连接已移交，未确认停服")
+			}
+			if client.exitConfirmed() {
+				return nil
+			}
+		case <-timer.C:
+			if force {
+				return apperr.New("PROCESS_STOP_FAILED", "等待游戏进程退出超时，保留服务器配置")
+			}
+			current.addConsole("system", "stop timeout reached, killing process tree")
+			force = true
+			deadline = time.Now().Add(10 * time.Second)
+		}
 	}
 }
 
@@ -266,47 +349,13 @@ func (m *Manager) Kill(instanceID string) error {
 		return err
 	}
 	if !current.op.TryLock() {
-		return apperr.New("INSTANCE_BUSY", "瀹炰緥姝ｅ湪鎵ц鍏朵粬鎿嶄綔")
+		return apperr.New("INSTANCE_BUSY", "实例正在执行其他操作")
 	}
 	defer current.op.Unlock()
 	if err := deploymentLockError(current); err != nil {
 		return err
 	}
-	current.mu.Lock()
-	if current.session == nil {
-		current.state = StateStopped
-		current.lastError = ""
-		current.mu.Unlock()
-		m.publishState(current)
-		return nil
-	}
-	current.state = StateStopping
-	current.expectedExit = true
-	done := current.session.Done()
-	current.mu.Unlock()
-	m.publishState(current)
-	return m.forceKillAndWait(current, done)
-}
-
-func (m *Manager) forceKillAndWait(current *instance, done <-chan struct{}) error {
-	current.mu.RLock()
-	client := current.session
-	pid := current.pid
-	instanceID := current.cfg.InstanceID
-	current.mu.RUnlock()
-	if client != nil {
-		_ = client.signal("kill")
-	}
-	_, _ = m.callSessionManager(sessionproto.Frame{Type: sessionproto.TypeSessionKill, RequestID: "kill-" + instanceID, Instance: instanceID})
-	if pid > 0 {
-		_ = KillProcessTreeByPID(pid)
-	}
-	select {
-	case <-done:
-		return nil
-	case <-time.After(10 * time.Second):
-		return apperr.New("PROCESS_STOP_FAILED", "?????????????")
-	}
+	return m.stopProcessLocked(current, true)
 }
 
 func (m *Manager) Restart(instanceID string) error {
@@ -315,7 +364,7 @@ func (m *Manager) Restart(instanceID string) error {
 		return err
 	}
 	if !current.op.TryLock() {
-		return apperr.New("INSTANCE_BUSY", "瀹炰緥姝ｅ湪鎵ц鍏朵粬鎿嶄綔")
+		return apperr.New("INSTANCE_BUSY", "实例正在执行其他操作")
 	}
 	defer current.op.Unlock()
 	if err := deploymentLockError(current); err != nil {
@@ -332,7 +381,7 @@ func (m *Manager) Command(instanceID, command string) error {
 		return apperr.New("INVALID_COMMAND", "控制台命令不能为空")
 	}
 	if len(command) > 8192 || strings.ContainsAny(command, "\x00\r\n") {
-		return apperr.New("INVALID_COMMAND", "鎺у埗鍙板懡浠ゅ寘鍚潪娉曞瓧绗︽垨瓒呰繃闀垮害闄愬埗")
+		return apperr.New("INVALID_COMMAND", "控制台命令包含非法字符或超过长度限制")
 	}
 	current, err := m.lookup(instanceID)
 	if err != nil {
@@ -340,8 +389,11 @@ func (m *Manager) Command(instanceID, command string) error {
 	}
 	current.mu.Lock()
 	defer current.mu.Unlock()
-	if current.deploymentLocked {
-		return apperr.New("INSTANCE_BUSY", "瀹炰緥宸茶閮ㄧ讲浠诲姟閿佸畾")
+	if current.deploymentLocked || current.deleting {
+		return apperr.New("INSTANCE_BUSY", "实例正在部署或删除")
+	}
+	if current.session != nil && current.session.hello.InputUnavailable {
+		return apperr.New("INVALID_STATE", "接管的进程没有可用的标准输入，请重启后再发送命令")
 	}
 	if current.state != StateRunning || current.session == nil {
 		return apperr.New("INVALID_STATE", "实例当前未运行")
@@ -372,6 +424,11 @@ func (m *Manager) StartAuto() {
 	for _, id := range ids {
 		if err := m.Start(id); err != nil {
 			if current, lookupErr := m.lookup(id); lookupErr == nil {
+				current.mu.Lock()
+				if current.state == StateRecovering && !current.deleting {
+					current.pendingAutoStart = true
+				}
+				current.mu.Unlock()
 				current.addConsole("system", fmt.Sprintf("automatic start failed: %v", err))
 			}
 		}

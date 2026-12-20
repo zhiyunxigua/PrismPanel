@@ -44,7 +44,7 @@ func (s *Store) CreateAudit(ctx context.Context, entry AuditLog) error {
 	if err != nil {
 		return err
 	}
-	if entry.Alert {
+	if entry.Alert && entry.AlertSeverity == "critical" {
 		if err := createAuditAlert(ctx, tx, entry, id, now); err != nil {
 			return err
 		}
@@ -165,6 +165,12 @@ func (s *Store) PurgeAudit(
 ) (int64, error) {
 	if batch <= 0 {
 		batch = 2000
+	}
+	// The separate alert queue contains a copy of the event details.
+	// Apply the same long retention window even after acknowledgement.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM audit_alerts
+		WHERE created_at < ? AND last_seen_at < ? LIMIT ?`, highRiskBefore, highRiskBefore, batch); err != nil {
+		return 0, err
 	}
 	result, err := s.db.ExecContext(ctx, `DELETE FROM audit_logs
 		WHERE created_at < ?

@@ -86,3 +86,45 @@ func TestCreateMissingWorkspaceLeavesItReadyForArchiveImport(t *testing.T) {
 		t.Fatalf("new workspace must remain empty before archive import: %#v", entries)
 	}
 }
+
+func TestDeleteOnlyRemovesRegistration(t *testing.T) {
+	data, workspace := t.TempDir(), t.TempDir()
+	manager, err := supervisor.NewManager(config.Default(), &eventbus.Bus{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage := store.NewServerStore(data)
+	service := NewService(storage, manager, nil)
+	server := model.ServerConfig{SchemaVersion: model.SchemaVersion, ServerID: "survival", Name: "Survival", Type: "standalone", Workspace: workspace, Port: 25565, Process: model.ProcessConfig{StartCommand: "server"}}
+	if _, err := service.Create(server); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{"server.properties", "world/level.dat", "plugins/example.jar"}
+	for _, file := range files {
+		path := filepath.Join(workspace, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("unchanged"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := service.Delete("survival"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Get("survival"); err == nil {
+		t.Fatal("still registered")
+	}
+	if _, err := manager.Get("survival"); err == nil {
+		t.Fatal("still managed")
+	}
+	if _, err := os.Stat(filepath.Join(data, "servers", "survival.json")); !os.IsNotExist(err) {
+		t.Fatalf("config still on disk: %v", err)
+	}
+	for _, file := range files {
+		content, err := os.ReadFile(filepath.Join(workspace, file))
+		if err != nil || string(content) != "unchanged" {
+			t.Fatalf("%s changed: %v", file, err)
+		}
+	}
+}

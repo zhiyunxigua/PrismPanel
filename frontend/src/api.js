@@ -15,6 +15,19 @@ export class ApiError extends Error {
   }
 }
 
+const sessionPath = "/api/v1/auth/session";
+let checkingSession;
+
+async function sessionExpired() {
+  if (!checkingSession) {
+    checkingSession = request(sessionPath)
+      .then(() => false)
+      .catch((error) => error instanceof ApiError && error.code === "UNAUTHENTICATED")
+      .finally(() => { checkingSession = undefined; });
+  }
+  return checkingSession;
+}
+
 export async function request(path, options = {}) {
   const headers = runtimeHeaders(options.headers || {});
   if (options.body !== undefined && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
@@ -27,6 +40,19 @@ export async function request(path, options = {}) {
   });
   const requestId = response.headers.get("X-Request-ID") || "";
   const contentType = response.headers.get("Content-Type") || "未知";
+  // The panel masks anonymous requests with the same plain 404 as a missing
+  // route. Never log out a valid session on a missing business resource.
+  if (response.status === 404 && !contentType.includes("application/json")) {
+    if (path === sessionPath) {
+      throw new ApiError("UNAUTHENTICATED", "请先登录", 404, requestId);
+    }
+    if (path.startsWith("/api/v1/") && path !== "/api/v1/auth/status" &&
+        path !== "/api/v1/auth/login" && await sessionExpired()) {
+      window.dispatchEvent(new CustomEvent("prism:session-expired"));
+      throw new ApiError("UNAUTHENTICATED", "登录已失效，请重新登录", 404, requestId);
+    }
+    throw new ApiError("NOT_FOUND", "请求的资源不存在", 404, requestId);
+  }
   let raw;
   try {
     raw = await response.text();
