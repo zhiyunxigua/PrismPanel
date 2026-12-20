@@ -10,12 +10,13 @@ import (
 type State string
 
 const (
-	StateStopped   State = "stopped"
-	StateStarting  State = "starting"
-	StateRunning   State = "running"
-	StateStopping  State = "stopping"
-	StateDeploying State = "deploying"
-	StateFailed    State = "failed"
+	StateStopped    State = "stopped"
+	StateStarting   State = "starting"
+	StateRunning    State = "running"
+	StateStopping   State = "stopping"
+	StateRecovering State = "recovering"
+	StateDeploying  State = "deploying"
+	StateFailed     State = "failed"
 )
 
 // Inactive reports whether the instance has no live process behind it. A
@@ -172,6 +173,11 @@ type instance struct {
 	pluginRuntimeMismatch bool
 	pluginFilesChanged    bool
 	deploymentLocked      bool
+	deploymentDone        chan struct{}
+	deleting              bool
+	removed               bool
+	retryPending          bool
+	pendingAutoStart      bool
 }
 
 func newInstance(cfg model.InstanceConfig, consoleCapacity int) *instance {

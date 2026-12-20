@@ -21,6 +21,7 @@ type sessionConn struct {
 	wait     error
 	once     sync.Once
 	detached bool
+	exited   bool
 }
 
 func dialSession(socket, token string, timeout time.Duration) (*sessionConn, error) {
@@ -28,6 +29,7 @@ func dialSession(socket, token string, timeout time.Duration) (*sessionConn, err
 	if err != nil {
 		return nil, err
 	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 	client := &sessionConn{conn: conn, br: bufio.NewReader(conn), writer: bufio.NewWriter(conn), done: make(chan struct{})}
 	if err := client.write(sessionproto.Frame{Type: sessionproto.TypeHello, Token: token}); err != nil {
 		_ = conn.Close()
@@ -46,6 +48,7 @@ func dialSession(socket, token string, timeout time.Duration) (*sessionConn, err
 		_ = conn.Close()
 		return nil, errors.New("session handshake is invalid")
 	}
+	_ = conn.SetDeadline(time.Time{})
 	client.hello = hello
 	return client, nil
 }
@@ -56,6 +59,7 @@ func (c *sessionConn) write(frame sessionproto.Frame) error {
 	if c.conn == nil {
 		return io.ErrClosedPipe
 	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	if err := sessionproto.WriteFrame(c.writer, frame); err != nil {
 		return err
 	}
@@ -105,6 +109,19 @@ func (c *sessionConn) Done() <-chan struct{} {
 }
 
 func (c *sessionConn) markExit(err error) {
+	c.mu.Lock()
+	c.exited = true
+	c.mu.Unlock()
+	c.markDisconnected(err)
+}
+
+func (c *sessionConn) exitConfirmed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.exited
+}
+
+func (c *sessionConn) markDisconnected(err error) {
 	c.mu.Lock()
 	c.wait = err
 	c.mu.Unlock()

@@ -111,9 +111,9 @@ const canViewTasks = computed(() => hasPermission("task.view"));
 const canCancelTasks = computed(() => hasPermission("task.cancel"));
 const canReadDeployment = computed(() => canViewTasks.value || canDeploy.value);
 const runningCount = computed(() => instances.value.filter((item) => item.state === "running").length);
-const allInactive = computed(() => instances.value.every((item) => ["stopped", "failed"].includes(item.state) && !item.deployment_locked));
+const deletingServer = ref(false);
 const groupBusy = computed(() => instances.value.some((item) => (
-  item.state === "starting" || item.state === "stopping" || item.state === "deploying"
+  item.state === "recovering" || item.state === "starting" || item.state === "stopping" || item.state === "deploying"
 )));
 const deploymentGroupLocked = computed(() => instances.value.some((item) => (
   item.deployment_locked || item.state === "deploying"
@@ -233,7 +233,7 @@ const pluginStatusLabels = {
 };
 const stateLabels = {
   stopped: "已停止", starting: "启动中", running: "运行中",
-  stopping: "停止中", deploying: "部署中", deployment_pending: "等待部署", failed: "异常",
+  stopping: "停止中", recovering: "恢复连接中", deploying: "部署中", deployment_pending: "等待部署", failed: "异常",
 };
 
 function displayState(instance) {
@@ -610,13 +610,13 @@ async function load(silent = false) {
 function stateTagType(state) {
   if (state === "running") return "success";
   if (state === "failed") return "danger";
-  if (state === "starting" || state === "stopping" || state === "deploying" || state === "deployment_pending") return "warning";
+  if (state === "recovering" || state === "starting" || state === "stopping" || state === "deploying" || state === "deployment_pending") return "warning";
   return "info";
 }
 
 function canRun(instance, action) {
   if (
-    !instance || instance.deployment_locked ||
+    !instance || deletingServer.value || instance.deployment_locked ||
     !hasInstancePermission(instance, "instance." + action) || actionLoading[instance.instance_id]
   ) return false;
   if (action === "start") return instance.state === "stopped" || instance.state === "failed";
@@ -696,31 +696,31 @@ async function saveServer({ config }) {
 }
 
 async function removeServer() {
-  if (!allInactive.value) {
-    ElMessage.warning("请先关闭该服务器组的全部子服");
-    return;
-  }
+  if (deletingServer.value) return;
   try {
     const result = await ElMessageBox.prompt(
-      "删除会移除 daemon 上的服务器配置，工作目录和文件不会被删除。",
+      "将先停止该组所有子服，再移除服务器组配置。正在执行的部署会先完成。停服超时将按原有规则强制停止。磁盘上的工作目录、存档和插件都会保留。",
       "删除服务器组",
       {
         type: "error",
         inputPlaceholder: "输入 " + server.value.name + " 确认",
         inputValidator: (value) => value === server.value.name || "服务器组名称不匹配",
-        confirmButtonText: "删除",
+        confirmButtonText: "停服并删除",
         cancelButtonText: "取消",
       },
     );
-    if (result.value !== server.value.name) return;
+    if (result.value !== server.value.name || deletingServer.value) return;
+    deletingServer.value = true;
     await request(
       `/api/v1/servers/${encodeURIComponent(serverId.value)}?node_id=${encodeURIComponent(nodeId.value)}`,
       { method: "DELETE" },
     );
-    ElMessage.success("服务器组已删除");
+    ElMessage.success("服务器组已移除，磁盘文件已保留");
     await router.replace({ name: "servers" });
   } catch (error) {
     if (error !== "cancel" && error !== "close") ElMessage.error(error.message);
+  } finally {
+    deletingServer.value = false;
   }
 }
 
@@ -1058,8 +1058,8 @@ onBeforeRouteLeave(async () => {
           @click="openDeployment('image_sync_back')"
         ><ArrowRightLeft :size="16" />{{ deploymentActive && deploymentTask?.kind === 'image_sync_back' ? '查看回同步' : '同步回镜像源' }}</el-button>
         <el-button v-if="canConfigure" :disabled="groupBusy || deploymentGroupLocked" @click="editorOpen = true"><Edit3 :size="16" />编辑配置</el-button>
-        <el-button v-if="canDelete" type="danger" plain :disabled="!allInactive" @click="removeServer">
-          <Trash2 :size="16" />删除
+        <el-button v-if="canDelete" type="danger" plain :loading="deletingServer" @click="removeServer">
+          <Trash2 :size="16" />{{ deletingServer ? "正在停服并删除" : "删除" }}
         </el-button>
       </div>
     </div>

@@ -122,6 +122,8 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Resolve existing sessions before accepting lifecycle or deletion requests.
+	manager.RecoverSessions()
 	manager.StartMetrics(ctx)
 	pluginManager.Start(ctx)
 	serverError := make(chan error, 1)
@@ -133,7 +135,6 @@ func run() error {
 		slog.Info("daemon listening", "address", fmt.Sprintf("%s://%s:%d", scheme, cfg.Server.Listen, cfg.Server.Port))
 		serverError <- listen()
 	}()
-	manager.RecoverSessions()
 	manager.StartAuto()
 
 	select {

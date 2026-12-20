@@ -30,10 +30,14 @@ func (m *Manager) DeployInstance(
 	defer current.op.Unlock()
 
 	current.mu.RLock()
+	if !current.managed || (current.deleting && !current.deploymentLocked) {
+		current.mu.RUnlock()
+		return apperr.New("INSTANCE_BUSY", "实例正在移除")
+	}
 	state := current.state
 	wasRunning := current.session != nil && state == StateRunning
 	current.mu.RUnlock()
-	if state == StateStarting || state == StateStopping || state == StateDeploying {
+	if state == StateRecovering || state == StateStarting || state == StateStopping || state == StateDeploying {
 		return apperr.New("INSTANCE_BUSY", "实例正在切换状态")
 	}
 	if wasRunning {
@@ -66,7 +70,10 @@ func (m *Manager) DeployInstance(
 	current.mu.Unlock()
 	m.publishState(current)
 
-	if wasRunning && shouldRestore() {
+	current.mu.RLock()
+	deleting := current.deleting
+	current.mu.RUnlock()
+	if wasRunning && !deleting && shouldRestore() {
 		startErr := m.startLocked(current)
 		if startErr != nil {
 			if applyErr != nil {

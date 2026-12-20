@@ -19,6 +19,7 @@ type Service struct {
 	supervisor *supervisor.Manager
 	mu         sync.RWMutex
 	servers    map[string]model.ServerConfig
+	deleting   map[string]bool
 }
 
 type ListResult struct {
@@ -31,7 +32,7 @@ func NewService(storage *store.ServerStore, manager *supervisor.Manager, configs
 	for _, cfg := range configs {
 		servers[cfg.ServerID] = cfg
 	}
-	return &Service{store: storage, supervisor: manager, servers: servers}
+	return &Service{store: storage, supervisor: manager, servers: servers, deleting: make(map[string]bool)}
 }
 
 func (s *Service) List() ListResult {
@@ -138,6 +139,9 @@ func (s *Service) Update(serverID string, cfg model.ServerConfig) ([]string, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.deleting[serverID] {
+		return nil, apperr.New("INSTANCE_BUSY", "服务器组正在删除")
+	}
 	old, exists := s.servers[serverID]
 	if !exists {
 		return nil, apperr.New("SERVER_NOT_FOUND", "服务器不存在")
@@ -159,18 +163,28 @@ func (s *Service) Update(serverID string, cfg model.ServerConfig) ([]string, err
 
 func (s *Service) Delete(serverID string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	old, exists := s.servers[serverID]
-	if !exists {
+	if _, exists := s.servers[serverID]; !exists {
+		s.mu.Unlock()
 		return apperr.New("SERVER_NOT_FOUND", "服务器不存在")
 	}
-	if err := s.supervisor.RemoveServer(serverID); err != nil {
-		return err
+	if s.deleting[serverID] {
+		s.mu.Unlock()
+		return apperr.New("INSTANCE_BUSY", "服务器组正在删除")
 	}
-	if err := s.store.Delete(serverID); err != nil {
-		_, _ = s.supervisor.ApplyServer(old)
-		return apperr.Wrap("CONFIG_WRITE_FAILED", "服务器配置删除失败", err)
+	s.deleting[serverID] = true
+	s.mu.Unlock()
+
+	err := s.supervisor.RemoveServerWithCommit(serverID, func() error {
+		if err := s.store.Delete(serverID); err != nil {
+			return apperr.Wrap("CONFIG_WRITE_FAILED", "服务器配置删除失败", err)
+		}
+		return nil
+	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.deleting, serverID)
+	if err == nil {
+		delete(s.servers, serverID)
 	}
-	delete(s.servers, serverID)
-	return nil
+	return err
 }
