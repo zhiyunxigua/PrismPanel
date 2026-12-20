@@ -35,7 +35,7 @@ import { changePassword, hasPermission, logout, sessionState } from "../session"
 import { checkWinAppUpdate, installWinAppUpdate, isWinApp } from "../runtime";
 import { currentTheme, toggleTheme } from "../theme";
 import { request } from "../api";
-import { auditActionLabel, riskTypes } from "../audit";
+import { auditActionLabel, criticalAlerts } from "../audit";
 import TaskRunDrawer from "../components/TaskRunDrawer.vue";
 
 const route = useRoute();
@@ -76,8 +76,9 @@ async function loadAlerts() {
   alertLoading.value = true;
   try {
     const data = await request("/api/v1/alerts?limit=20");
-    alerts.value = data.items || [];
-    alertTotal.value = data.total || alerts.value.length;
+    const pending = criticalAlerts(data.items, data.total);
+    alerts.value = pending.items;
+    alertTotal.value = pending.total;
   } catch {
     // The bell is decorative for accounts without alert.view.
   } finally {
@@ -302,8 +303,8 @@ async function submitPassword() {
               <span>{{ taskRunningCount }}</span>
             </button>
           </el-tooltip>
-          <el-tooltip v-if="canViewAlerts" content="安全告警" placement="bottom">
-            <button class="icon-control count-control" type="button" aria-label="安全告警" @click="alertDrawerOpen = true">
+          <el-tooltip v-if="canViewAlerts" content="严重告警" placement="bottom">
+            <button class="icon-control count-control" type="button" aria-label="严重告警" @click="alertDrawerOpen = true">
               <Bell :size="19" />
               <span>{{ alertTotal }}</span>
             </button>
@@ -372,15 +373,13 @@ async function submitPassword() {
     v-model="taskDrawerOpen"
     @running-count="taskRunningCount = $event"
   />
-  <el-drawer v-model="alertDrawerOpen" title="安全告警（近 7 天）" size="min(460px, 92vw)">
+  <el-drawer v-model="alertDrawerOpen" title="严重告警（近 7 天）" size="min(460px, 92vw)">
     <div v-if="alertLoading && !alerts.length" v-loading="true" class="drawer-loading" />
     <div v-else-if="!alerts.length" class="drawer-empty"><Inbox :size="24" /><span>暂无未处理告警</span></div>
     <ul v-else class="topbar-alert-list">
       <li v-for="alert in alerts" :key="alert.id">
         <div class="topbar-alert-head">
-          <el-tag :type="riskTypes[alert.severity]" effect="dark" size="small">
-            {{ alert.severity === "critical" ? "严重" : "警告" }}
-          </el-tag>
+          <el-tag type="danger" effect="dark" size="small">严重</el-tag>
           <strong>{{ auditActionLabel(alert.action) }}</strong>
         </div>
         <small>

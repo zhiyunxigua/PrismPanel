@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// AuditAlert is a high value audit event that is surfaced on the overview page
-// until somebody acknowledges it. Alerts are stored separately from the
+// AuditAlert is a critical event shown on the overview while pending.
+// Alerts are stored separately from the
 // append-only audit log so acknowledging never mutates history.
 type AuditAlert struct {
 	ID               string         `json:"id"`
@@ -40,6 +40,10 @@ type AuditAlert struct {
 // alertAggregationWindow collapses repeated identical events (same actor,
 // action and resource) into one row so a noisy actor can not flood the panel.
 const alertAggregationWindow = 5 * time.Minute
+
+// Older versions also queued warnings. Keep those rows out of aggregation,
+// counts, lists and acknowledgements without rewriting their history.
+const pendingAlertSQL = "severity = 'critical' AND acked_at IS NULL"
 
 var criticalAlertActions = map[string]struct{}{
 	"system.initialize":                {},
@@ -98,9 +102,8 @@ var (
 	}
 )
 
-// AuditAlertPolicy decides whether an audit action has to be pushed to the
-// overview alert list. It is intentionally narrower than risk_level: a plain
-// record update is high risk for colouring, but must not page everyone.
+// AuditAlertPolicy labels warnings and critical events in the user log.
+// Only critical events need acknowledgement, independently of risk_level.
 func AuditAlertPolicy(action string, detail map[string]any, riskLevel string) (bool, string) {
 	if _, exists := criticalAlertActions[action]; exists {
 		return true, "critical"
@@ -201,7 +204,7 @@ func createAuditAlert(ctx context.Context, tx *transaction, entry AuditLog, audi
 	}
 	var existing string
 	err = tx.QueryRowContext(ctx, `SELECT id FROM audit_alerts
-		WHERE acked_at IS NULL AND action = ? AND actor_username = ? AND resource_id = ?
+		WHERE `+pendingAlertSQL+` AND action = ? AND actor_username = ? AND resource_id = ?
 		  AND created_at >= ?
 		ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
 		entry.Action, entry.ActorUsername, entry.ResourceID, now.Add(-alertAggregationWindow)).Scan(&existing)
@@ -237,7 +240,7 @@ func (s *Store) ListOpenAlerts(ctx context.Context, since time.Time, limit int) 
 		limit = 20
 	}
 	rows, err := s.db.QueryContext(ctx, "SELECT "+auditAlertColumns+` FROM audit_alerts
-		WHERE acked_at IS NULL AND created_at >= ?
+		WHERE `+pendingAlertSQL+` AND created_at >= ?
 		ORDER BY created_at DESC LIMIT ?`, since, limit)
 	if err != nil {
 		return nil, err
@@ -257,7 +260,7 @@ func (s *Store) ListOpenAlerts(ctx context.Context, since time.Time, limit int) 
 func (s *Store) CountOpenAlerts(ctx context.Context, since time.Time) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_alerts
-		WHERE acked_at IS NULL AND created_at >= ?`, since).Scan(&count)
+		WHERE `+pendingAlertSQL+` AND created_at >= ?`, since).Scan(&count)
 	return count, err
 }
 
@@ -272,7 +275,7 @@ func (s *Store) AckAlert(
 	}
 	result, err := s.db.ExecContext(ctx, `UPDATE audit_alerts
 		SET acked_by_user_id = ?, acked_by_username = ?, acked_at = ?, ack_note = ?
-		WHERE id = ? AND acked_at IS NULL`, actorID, username, now, note, alertID)
+		WHERE id = ? AND `+pendingAlertSQL, actorID, username, now, note, alertID)
 	if err != nil {
 		return false, err
 	}

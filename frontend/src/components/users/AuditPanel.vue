@@ -4,7 +4,7 @@ import { useRoute } from "vue-router";
 import { FileClock, KeyRound, MonitorSmartphone, RefreshCw, Search } from "lucide-vue-next";
 import { ElMessage } from "element-plus";
 import { request } from "../../api";
-import { auditActionLabel, authLabels, clientLabels, riskLabels, riskTypes } from "../../audit";
+import { alertLabel, auditActionLabel, authLabels, clientLabels, riskLabels, riskTypes } from "../../audit";
 
 const route = useRoute();
 const loading = ref(false);
@@ -83,11 +83,6 @@ function formatDate(value) {
     year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", second: "2-digit",
   }).format(new Date(value));
-}
-
-function alertLabel(row) {
-  if (!row.alert) return "";
-  return row.alert_severity === "critical" ? "严重" : "警告";
 }
 
 onMounted(() => {

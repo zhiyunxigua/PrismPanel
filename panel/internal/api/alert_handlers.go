@@ -10,7 +10,7 @@ import (
 )
 
 // alertOverviewWindow bounds how long an unacknowledged alert keeps showing on
-// the overview. The audit log keeps the underlying event forever.
+// the overview. Audit log retention is independent of this window.
 const alertOverviewWindow = 7 * 24 * time.Hour
 
 func (s *Server) handleAlerts(writer http.ResponseWriter, request *http.Request) {
@@ -72,13 +72,12 @@ func (s *Server) handleAlert(writer http.ResponseWriter, request *http.Request) 
 		request.Context(), parts[0], session.User.ID, session.User.Username, note, time.Now().UTC(),
 	)
 	err = publicError(err)
+	if err == nil && !changed {
+		err = apiError("NOT_FOUND", "未找到待确认的严重告警")
+	}
 	s.recordResource(request, "alert.acknowledge", parts[0], "", map[string]any{"note": note}, err)
 	if err != nil {
 		writeRequestError(writer, err)
-		return
-	}
-	if !changed {
-		writeRequestError(writer, apiError("NOT_FOUND", "告警不存在或已被确认"))
 		return
 	}
 	writeSuccess(writer, map[string]any{"acknowledged": true})
