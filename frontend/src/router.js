@@ -173,4 +173,11 @@ router.beforeEach(async (to) => {
   return true;
 });
 
+window.addEventListener("prism:session-expired", () => {
+  const current = router.currentRoute.value;
+  if (current.meta.auth) {
+    router.replace({ name: "login", query: { redirect: current.fullPath } });
+  }
+});
+
 export default router;

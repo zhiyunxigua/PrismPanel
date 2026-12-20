@@ -140,7 +140,7 @@ func (s *Server) handleWinAppReleaseDownload(writer http.ResponseWriter, request
 	}
 	writer.Header().Set("Content-Type", "application/vnd.microsoft.portable-executable")
 	writer.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="PrismPanel-%s.exe"`, release.Version))
-	writer.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	writer.Header().Set("Cache-Control", "private, no-store")
 	writer.Header().Set("ETag", `"`+release.SHA256+`"`)
 	http.ServeFile(writer, request, artifactPath)
 }

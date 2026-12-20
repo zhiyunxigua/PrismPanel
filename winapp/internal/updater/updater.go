@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"PrismPanel-winapp/internal/proxy"
 )
 
 const maxExecutableSize = int64(256 * 1024 * 1024)
@@ -49,8 +51,8 @@ type apiEnvelope struct {
 	} `json:"error,omitempty"`
 }
 
-func Check(ctx context.Context, panelURL, currentVersion string) (Status, error) {
-	base, err := normalizePanelURL(panelURL)
+func Check(ctx context.Context, proxyURL, proxySession, currentVersion string) (Status, error) {
+	base, err := localProxyURL(proxyURL, proxySession)
 	if err != nil {
 		return Status{}, err
 	}
@@ -66,6 +68,7 @@ func Check(ctx context.Context, panelURL, currentVersion string) (Status, error)
 		return Status{}, err
 	}
 	request.Header.Set("User-Agent", "PrismPanel-WinApp/"+currentVersion)
+	request.Header.Set(proxy.ClientSessionHeader, proxySession)
 	response, err := restrictedClient(base).Do(request)
 	if err != nil {
 		return Status{}, fmt.Errorf("检查 WinApp 更新失败: %w", err)
@@ -103,11 +106,11 @@ func Check(ctx context.Context, panelURL, currentVersion string) (Status, error)
 	return status, nil
 }
 
-func Download(ctx context.Context, panelURL string, release Release) (string, error) {
+func Download(ctx context.Context, proxyURL, proxySession string, release Release) (string, error) {
 	if err := validateRelease(release); err != nil {
 		return "", err
 	}
-	base, err := normalizePanelURL(panelURL)
+	base, err := localProxyURL(proxyURL, proxySession)
 	if err != nil {
 		return "", err
 	}
@@ -119,6 +122,7 @@ func Download(ctx context.Context, panelURL string, release Release) (string, er
 	if err != nil {
 		return "", err
 	}
+	request.Header.Set(proxy.ClientSessionHeader, proxySession)
 	response, err := restrictedClient(base).Do(request)
 	if err != nil {
 		return "", fmt.Errorf("下载 WinApp 更新失败: %w", err)
@@ -329,10 +333,10 @@ func validateWindowsExecutable(path string) error {
 	return nil
 }
 
-func normalizePanelURL(value string) (*url.URL, error) {
+func localProxyURL(value, session string) (*url.URL, error) {
 	parsed, err := url.Parse(strings.TrimRight(strings.TrimSpace(value), "/"))
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return nil, errors.New("Panel 地址无效")
+	if err != nil || parsed.Scheme != "http" || parsed.Hostname() != "127.0.0.1" || parsed.Port() == "" || parsed.User != nil || session == "" {
+		return nil, errors.New("WinApp 本地代理会话不可用")
 	}
 	parsed.Path = ""
 	parsed.RawQuery = ""
